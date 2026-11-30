@@ -1,24 +1,25 @@
 # Warpee
 
-## 14.3
+## 14.4
 
 ENG
 
 **Retail / Forever**
 
-- Added, Heading size: section names, list heads and the group band are drawn up to four points larger.
-- Added, Item level by track: the item level number wears the colour of its upgrade track.
-- Changed, the separator list gained None and Apostrophe, and Compact amounts is now a switch of its own.
-- Fixed, a piece that arrived while the categories were being rebuilt landed at the end of its category instead of its sorted place.
-- Fixed, on Forever a currency that cannot be moved to another character no longer promises a transfer in the tooltip.
+- Changed, section names and list heads now take a warm colour, and the group band a steel one, instead of the accent.
+- Changed, the accent line under Recent and Favorites is now drawn in the category view too.
+- Changed, a Recent row that appears or empties now settles the page by its own height in the same pass, instead of a full layout a frame later, and reports the same height the page sized it from.
+- Fixed, a Lua error when the cells were repainted with the pointer resting on a frame the game keeps forbidden to addons.
+- Fixed, with Combine stacks on, closing a trade, mail or merchant window no longer leaves crosshair holes where the folded stacks stood.
+- Fixed, a ghost in the Favorites row and the pocket wears the ring of its pin again.
 
 RU
 
 **Ритейл / Форель**
 
-- Добавлено, «Размер заголовков»: названия разделов, заголовки списков и полоса группы рисуются крупнее, до четырёх пунктов.
-- Добавлено, «Уровень предмета по треку»: число уровня носит цвет своего трека улучшения.
-- Изменено, в списке разделителя появились «Без разделителя» и «Апостроф», а «Компактные суммы» теперь отдельный чекбокс.
-- Исправлено, что вещь, пришедшая во время перестройки категорий, попадала в конец категории, а не на своё место по сортировке.
-- Исправлено, что на Форевере валюта, которую нельзя передать другому персонажу, больше не обещает передачу в подсказке.
-
+- Изменено, названия разделов и заголовки списков теперь тёплого цвета, а полоса группы — стального, вместо прежнего акцентного.
+- Изменено, акцентная полоска под «Недавним» и «Избранным» теперь рисуется и в виде категорий.
+- Изменено, появившийся или опустевший ряд «Недавнего» теперь переставляет страницу на свою высоту в том же проходе, а не полной раскладкой кадром позже, и отдаёт странице ту же высоту, из которой та его и считала.
+- Исправлено, ошибка Lua при перерисовке ячеек, когда курсор стоял на фрейме, который игра держит закрытым от аддонов.
+- Исправлено: при включённом «Объединять стопки» закрытие окна торговли, почты или торговца больше не оставляет крестиков на местах сложившихся стопок.
+- Исправлено, что у госта в «Избранном» и в кармане снова видна обводка его пина.
