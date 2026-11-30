@@ -641,11 +641,8 @@ function Rec:Warm()
   if not self.clear then
     local c = ns.CreateTextButton(frame, 10)
     ns.LocalText(c.Text, "Clear")
-    -- 0.85, the alpha the section heads are drawn at: at full strength Clear read as the brighter of the two
-    -- words on the line. The colour still answers hover and the empty list, alpha only matches the caption.
-    c:SetAlpha(0.85)
-    -- Azure lifted the way the heading beside it is: the word stands on that heading's line, and the two
-    -- hues have to be held off the item numbers by the same rule.
+    -- The addon's action ink at full strength, like Add in the bags: azure is the pressable word's colour here,
+    -- and the off state greys it when there is nothing to clear. At 0.85 alpha it was a washed grey-blue.
     c.wpeHeadingInk = true
     c:SetScript("OnClick", function(s) if s.wpeOn then Rec:Wipe() end end)
     c:Hide()
@@ -688,11 +685,21 @@ function Rec:Hide()
   end
 end
 
+-- The row's one height: the caption's line and the gap under it, then its cells. The six at the foot of the
+-- lists are Favorites' own (see Bags:ListTail) and never this row's -- a guard that compared a height with them
+-- against the figure this row reports without them never matched, so every bag update while the band stood
+-- asked the window for a full relayout a frame later. One function, read by the page and by the row's own
+-- settle, so the two cannot disagree again.
+local function rowHeights(d, size)
+  local head = ns.HeadSize(d.labelH) + d.labelGap
+  return head, head + (tonumber(size) or 0)
+end
+
 function Rec:Height(size)
   if not self:BagsOn() then return 0 end
   if not self:Armed() then return 0 end
-  local d = ns.Density(size)
-  return ns.HeadSize(d.labelH) + d.labelGap + (tonumber(size) or 0) + 6
+  local _, h = rowHeights(ns.Density(size), size)
+  return h
 end
 
 function Rec:Feed(n)
@@ -748,6 +755,7 @@ function Rec:Apply(bags, x, top, size, gap)
   if not (bags and bags.frame) then return 0 end
   local frame = bags.frame
   local d = ns.Density(size)
+  local headH, rowH = rowHeights(d, size)
   self.args = { bags = bags, x = x, top = top, size = size, gap = gap }
   local n = bagCapacity()
   local feed = viewFeed(bagView, n, false)
@@ -801,33 +809,34 @@ function Rec:Apply(bags, x, top, size, gap)
       Rec:Settle()
     end)
   end
+  -- No row until it holds something: an empty band is a caption over nothing, and in the grid it is a hole
+  -- above the cells. The moment the first item arrives the band is up (see Rec:Armed).
   if not self:Armed() then
     self:Hide()
     return 0
   end
   if not self.warmed then self:Warm() end
   if not self.label then
-    -- The section names in the grid are accent (see the layout's SetTextColor), and these two are
-    -- typographic peers of them: same face, same FONT - 4, same one word above a run of cells. Left at
-    -- dim they were the only grey heads in a window painted in accent and azure, which read as a
-    -- switched-off control rather than a caption. The ink is the sections' own, softened by alpha --
-    -- the standing rule here is the same colour quieter, never a second colour -- so the four section
-    -- heads still lead the two list heads above them.
-    local fs = Theme:Label(frame, 11, "accent")
-    fs:SetAlpha(0.85)
+    -- The section names in the grid take the same ink (see the layout's SetTextColor), and these two are
+    -- typographic peers of them: same face, same FONT - 4, same one word above a run of cells. Left at dim
+    -- they were the only grey heads in a window painted in ink and steel, which read as a switched-off
+    -- control rather than a caption; the accent they used to wear was the loudest ink on the page, ten times
+    -- over. The ink at full strength, not the accent at 0.85: the pair was measured at 5.5:1, and an alpha
+    -- over it would put a caption back under the line it was picked to clear.
+    local fs = Theme:Label(frame, 11, "ink")
     fs:SetJustifyH("LEFT")
     ns.LocalText(fs, "Recent")
     self.label = fs
   end
   self.label:SetFont(bags.fontPath or ns.Fonts:Current(), ns.HeadSize(d.font - 4), ns.OutlineFlags())
-  -- The ink the captions below are painted with, not the raw accent: HeadingInk lifts a hue that would
-  -- read as an item number under it, and a head left at the saturated accent beside lifted captions is
-  -- the one blue left on the page.
-  self.label:SetTextColor(ns.HeadingInk("accent"))
+  -- The ink the captions below are painted with, never the raw theme colour: HeadingInk lifts a hue that
+  -- would read as an item number under it, and a head painted some other way would be the one colour on the
+  -- page that belongs to neither level.
+  self.label:SetTextColor(ns.HeadingInk("ink"))
   self.label:ClearAllPoints()
   ns.SnapPoint(self.label, "TOPLEFT", frame, "TOPLEFT", x, -top)
   self.label:Show()
-  local rowY = top + ns.HeadSize(d.labelH) + d.labelGap
+  local rowY = top + headH
   if self.clear then
     self.clear.Text:SetFont(bags.fontPath or ns.Fonts:Current(), ns.HeadSize(d.font - 5), ns.OutlineFlags())
     self.clear:SetSize(math.ceil(self.clear.Text:GetStringWidth()) + 8, ns.HeadSize(d.labelH))
@@ -876,26 +885,29 @@ function Rec:Apply(bags, x, top, size, gap)
     end
   end
   self:Cooldowns()
-  return ns.HeadSize(d.labelH) + d.labelGap + size
+  return rowH
 end
 function Rec:Refresh()
   local a = self.args
   local live = (a and a.bags and a.bags.frame and a.bags.frame:IsShown()) and true or false
   if live and self:Height(a.size) ~= (a.bags.recentH or 0) then
-    -- The grid has to move, but not from inside a bag event: a full Bags:Layout there relayed out every cell
-    -- on the screen, 10 to 16 ms on the same event that brings the row in, and the player felt it as the
-    -- window freezing on a loot. The request is made once and the next frame does it, so a burst of events
-    -- that changes the row three times still costs one layout.
-    if not self.needLayout then
-      self.needLayout = true
-      C_Timer.After(0, function()
-        self.needLayout = nil
-        local b = ns.Bags
-        local f = b and b.frame
-        if f and f.IsShown and f:IsShown() then b:Layout() end
-      end)
-    end
-    return
+    -- The band's own height moved -- the first use arms it, a wipe takes it away -- and only the air between
+    -- the header and the grid moved with it: nothing inside the grid changed. So the page is settled from the
+    -- two heights alone (see Bags:SyncRows), the way a Favorites band reports its own, and in this pass rather
+    -- than a frame later: a full Bags:Layout here restated every cell of the window on the same event that
+    -- brought the row in -- 10 to 16 ms of it, felt as the window freezing on a loot -- and the deferred pass
+    -- showed the row drawn in its new place a frame before the content under it followed.
+    local bags = a.bags
+    bags.recentH = self:Height(a.size)
+    -- Favorites stands under this row, so its band moves with this one's foot; this row's cells hang from the
+    -- header and do not move whatever the band reports.
+    local fav = ns.Fav
+    local favOn = (fav and fav.Enabled and fav:Enabled()) and true or false
+    bags.listGap = (bags.recentH > 0 and favOn) and 8 or 0
+    bags.favH = (fav and fav.Apply and fav:Apply(bags, a.x, a.top + bags.recentH + bags.listGap,
+                                                 a.size, a.gap)) or 0
+    if bags.favH == 0 then bags.listGap = 0 end
+    if bags.SyncRows then bags:SyncRows() end
   end
   if live then
     self:Apply(a.bags, a.x, a.top, a.size, a.gap)

@@ -803,7 +803,10 @@ function ns.RefreshCellTip(frame, cell)
     local over = false
     for i = 1, #foci do
       local p = foci[i]
-      while p and p ~= frame do p = p:GetParent() end
+      -- The focus itself can be a frame the game keeps forbidden to addons (a UI widget's bar from a world
+      -- quest, a secure frame), where GetParent throws; ns.ParentOf reads the step through the client's guard
+      -- and gives nil there, which ends the walk on the "not ours" answer instead of taking the window down.
+      while p and p ~= frame do p = ns.ParentOf(p) end
       if p == frame then over = true; break end
     end
     if not over then return end
@@ -814,7 +817,7 @@ function ns.RefreshCellTip(frame, cell)
       local p = foci[i]
       while p and p ~= frame do
         if p.wpeBagID and not p.wpeBare and p.GetID then b = p; break end
-        p = p:GetParent()
+        p = ns.ParentOf(p)
       end
       if b then break end
     end
@@ -3482,12 +3485,7 @@ function ns.PinTierFit(g)
   g.tier:SetPoint("TOPLEFT", g, "TOPLEFT", -3, 2)
 end
 
--- An empty cell of a row is told from a cell of the grid by the plus alone. The two skinned
--- themes already mark the empty cell with the game's own slot art, so a plus laid over that
--- art reads as a mark on it instead of as an invitation, and those two go without one.
-function ns.GhostPlus()
-  return not (Theme.Skinned and Theme:Skinned())
-end
+
 
 -- Blue edge means the item is on you, gold means it is not with you at all. Gear
 -- carries its item level and its gear set instead of a count; the craft rank is
@@ -3504,6 +3502,7 @@ function ns.PaintPin(g, pin, t, btn)
     if g.ilvl then g.ilvl:Hide() end
     if g.outfit then g.outfit:Hide() end
     ns.SetEdge(g, Theme:C("emptyLine"))
+    if g.SetRing then g:SetRing(nil) end
     return
   end
   local id = ns.ItemStubID(pin)
@@ -3511,8 +3510,11 @@ function ns.PaintPin(g, pin, t, btn)
   g.icon:SetTexture(ns.PinIcon(id)); g.icon:Show()
   g.icon:SetDesaturated(gear)
   g.icon:SetAlpha(gear and 1 or 0.55)
-  if g.plus then ns.ShowMark(g, false) end
-  ns.SetEdge(g, Theme:C(ns.PinWorn(pin, t) and "worn" or "gone"))
+  -- The ring is the ghost's own and sits over the cell art, since the backdrop's edge under that art is
+  -- covered. Both are set from the one key so the two can never tell different stories.
+  local edgeKey = ns.PinWorn(pin, t) and "worn" or "gone"
+  ns.SetEdge(g, Theme:C(edgeKey))
+  if g.SetRing then g:SetRing(edgeKey) end
   local art = ns.PinTier(pin)
   if g.tier then
     if art then

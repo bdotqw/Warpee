@@ -297,7 +297,9 @@ local function ownSlotFocus()
   for _ = 1, 4 do
     if not f or f == UIParent then return nil end
     if f.wpeBagID ~= nil then return f end
-    f = f.GetParent and f:GetParent() or nil
+    -- The focus can be a frame the game keeps forbidden to addons, where GetParent throws: the guarded step
+    -- answers nil there and the walk just finds no cell of ours.
+    f = ns.ParentOf(f)
   end
   return nil
 end

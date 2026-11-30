@@ -531,9 +531,11 @@ local function hoveredCell()
   for i = 1, #foci do
     local f = foci[i]
     for _ = 1, 4 do
-      if not (f and f.GetParent) then break end
+      if not f then break end
       if f.wpeID and f.SetAttribute and f.IsVisible and f:IsVisible() then return f end
-      f = f:GetParent()
+      -- A widget bar or a secure frame can be the focus, and GetParent throws on those; the guarded step
+      -- ends the walk there, where nothing of ours can be above it.
+      f = ns.ParentOf(f)
     end
   end
 end

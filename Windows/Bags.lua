@@ -459,15 +459,61 @@ function Bags:ListTail() return ((self.favH or 0) > 0) and 6 or 0 end
 -- The gap between the last row of the lists and the grid, and the one band that separates them: fifteen
 -- points from the last cell to the grid, whatever the foot already carries -- the count the pocket keeps
 -- around its line, and where the old eighteen plus six made twenty-four. Zero when another caption
--- already does the separating: merged reagents carry none, hidden ones leave nothing, and category view
--- or a named split grid opens on a caption of its own.
+-- already does the separating: merged reagents carry none, hidden ones leave nothing, and a named split
+-- grid opens on a caption of its own. Category view used to be in that list, and it was the one place the
+-- seam was missed: the band heading over the first group is a caption, but it is also a fold handle and
+-- reads as structure, so the lists sat on top of it with no line of their own. Both views now wear it.
 function Bags:ListSep()
   local rows = (self.recentH or 0) + (self.favH or 0) + (self.listGap or 0)
-  if rows <= 0 or self:ReagentsUp() or self:CatMode() then return 0 end
-  local hide = self.hideReagents and true or false
-  local merge = (not hide) and self.mergeReagents and true or false
-  if (not merge) and self.splitBags and self.nameBags then return 0 end
+  if rows <= 0 then return 0 end
+  -- Only the grid can put a caption of its own between the lists and the cells: the reagent block standing
+  -- on top, or a named split grid. Category view hides both -- it has no reagent row and no bag captions --
+  -- so there the seam is always the lists' own.
+  if not self:CatMode() then
+    if self:ReagentsUp() then return 0 end
+    local hide = self.hideReagents and true or false
+    local merge = (not hide) and self.mergeReagents and true or false
+    if (not merge) and self.splitBags and self.nameBags then return 0 end
+  end
   return 15 - self:ListTail()
+end
+
+-- The seam under the lists, placed from the heights the last pass took. Kept in one place because the row's
+-- own height can change between two full passes (see Bags:SyncRows): a second copy of this arithmetic that
+-- rounded a point differently is exactly the step the eye catches when the band grows or shrinks.
+function Bags:PlaceListLine()
+  local line = self.listLine
+  if not line then return end
+  -- Under the block, not between its rows: one band whether one list stands or both do, in the grid and
+  -- over the category sections alike -- a seam under the lists, never a line between them.
+  local sep = self:ListSep()
+  if sep <= 0 then line:Hide(); return end
+  ns.PixelLine(line, 1)
+  line:ClearAllPoints()
+  -- Centred, not dropped in by hand: the band is one point tall, so the air it may share is the
+  -- space above the last cell (the lists' own foot) plus the gap, less that one point. Eight over
+  -- and six under was what the eye caught; this splits it even, 7 and 7, in all three cases.
+  local y = self:BaseTop() + (self.recentH or 0) + (self.listGap or 0) + (self.favH or 0)
+            + math.floor((sep - 1 - self:ListTail()) / 2)
+  ns.SnapPoint(line, "TOPLEFT", self.frame, "TOPLEFT", PAD, -y)
+  ns.SnapPoint(line, "TOPRIGHT", self.frame, "TOPRIGHT", -PAD, -y)
+  line:Show()
+end
+
+-- The lists above the grid changed height between two full passes: over the categories an empty Favorites row
+-- gives up the cells it kept for a drag and takes them back when one arrives. Only the air between the header
+-- and the grid moved, so the content is put back at the new offset and the window resized around it; the grid
+-- keeps its own size and every cell, caption and hole inside it moves with the content, untouched. The full
+-- pass still owns the picture -- this only keeps the page from stepping while the cursor is up.
+function Bags:SyncRows()
+  if not (self.frame and self.content) then return end
+  self.content:ClearAllPoints()
+  ns.SnapPoint(self.content, "TOPLEFT", self.frame, "TOPLEFT", PAD, -self:TopOffset())
+  self:PlaceListLine()
+  if self.contentH then self:Resize(self.contentH) end
+  if self.gridH then
+    self:CurrencyPlace(self.pxSize or self.iconSize, self.pxGap or self.gap, self.gridH)
+  end
 end
 
 function Bags:FlowHeader()
@@ -1611,26 +1657,7 @@ function Bags:Layout(capture, light)
     self.favH = ns.Fav and ns.Fav:Apply(self, PAD, self:BaseTop() + self.recentH + self.listGap,
                                         size, gap) or 0
     if self.favH == 0 then self.listGap = 0 end
-    local line = self.listLine
-    if line then
-      -- Under the block, not between its rows: one band whether one list stands or both do, and none
-      -- when the captions above the grid already do the separating.
-      local sep = self:ListSep()
-      if sep > 0 then
-        ns.PixelLine(line, 1)
-        line:ClearAllPoints()
-        -- Centred, not dropped in by hand: the band is one point tall, so the air it may share is the
-        -- space above the last cell (the lists' own foot) plus the gap, less that one point. Eight over
-        -- and six under was what the eye caught; this splits it even, 7 and 7, in all three cases.
-        local y = self:BaseTop() + self.recentH + self.listGap + self.favH
-                  + math.floor((sep - 1 - self:ListTail()) / 2)
-        ns.SnapPoint(line, "TOPLEFT", self.frame, "TOPLEFT", PAD, -y)
-        ns.SnapPoint(line, "TOPRIGHT", self.frame, "TOPRIGHT", -PAD, -y)
-        line:Show()
-      else
-        line:Hide()
-      end
-    end
+    self:PlaceListLine()
   end
 
   self.content:ClearAllPoints()
@@ -2053,6 +2080,9 @@ function Bags:Layout(capture, light)
   -- The currencies stand under the grid, seamed off by their own hairline: measured before the window is
   -- sized, seated once it is (a light pass seats positions only, the trailing full pass paints too).
   local gridH = contentH
+  -- Kept for the row's own settle (see SyncRows): the currency band is placed against the grid's height,
+  -- and a re-seat of the content must put it back without measuring the grid again.
+  self.gridH = gridH
   local curH = self:CurrencyMeasure(size, gap, cols)
   if curH > 0 then contentH = contentH + curH end
 
@@ -2317,7 +2347,7 @@ function Bags:CatLabel(i)
   self.catLabels = self.catLabels or {}
   local fs = self.catLabels[i]
   if not fs then
-    fs = Theme:Label(self.content, ns.HeadSize(FONT - 4), "dim")
+    fs = Theme:Label(self.content, ns.HeadSize(FONT - 4), "ink")
     fs:SetJustifyH("LEFT")
     self.catLabels[i] = fs
   end
@@ -2429,7 +2459,7 @@ function Bags:CatGroupLabel(i)
   self.catGLabels = self.catGLabels or {}
   local fs = self.catGLabels[i]
   if not fs then
-    fs = Theme:Label(self.content, ns.HeadSize(FONT - 2), "azure")
+    fs = Theme:Label(self.content, ns.HeadSize(FONT - 2), "band")
     fs:SetJustifyH("LEFT")
     self.catGLabels[i] = fs
   end
@@ -3426,13 +3456,14 @@ function Bags:LayoutCats(place, park, size, gap, step, cols, light)
       self:CatGroupCount(gi):Hide()
       local headH
       if isHead then
-        -- The band is the one heading that does not take the accent: it is structure, and the accent belongs to
-        -- the sections below, which are what the player scans for. Capitals alone did not carry that: set two
-        -- points above a caption, a band read no larger than the caption under it, and in a narrow-caps face it
-        -- read smaller still. One point under the body font, against the caption's four under it, makes the band
-        -- the first word the eye takes on the page.
+        -- The band is the one heading that does not take the content ink: it is structure, and the sections
+        -- below are what the player scans for. Capitals alone did not carry that: set two points above a
+        -- caption, a band read no larger than the caption under it, and in a narrow-caps face it read smaller
+        -- still. One point under the body font, against the caption's four under it, makes the band the first
+        -- word the eye takes on the page, and the steel holds it apart from the sand below while the accent is
+        -- left to the hover and the active state.
         glabel:SetFont(self.fontPath or ns.Fonts:Current(), ns.HeadSize(FONT - 1), ns.OutlineFlags())
-        glabel:SetTextColor(ns.HeadingInk("azure"))
+        glabel:SetTextColor(ns.HeadingInk("band"))
         fitLabel(glabel, Cats:GroupName(band.key), gridW - labelX, true)
         glabel:ClearAllPoints()
         ns.SnapPoint(glabel, "TOPLEFT", self.content, "TOPLEFT", labelX, -textY)
@@ -3471,12 +3502,12 @@ function Bags:LayoutCats(place, park, size, gap, step, cols, light)
     local name = b.name
     local n = isEmpty and emptyTiles or #b.slots
     local label = self:CatLabel(si)
-    -- Set as a file every layout so a font change reaches the caption. The accent, one step under the band and
-    -- in the name's own case: this is the word the player scans for, so it is the heading that gets the
-    -- theme's colour. HeadingInk holds that colour off the item palette where the two would meet, so a caption
-    -- in a pink or class-colored theme does not wear the hue of the numbers under it.
+    -- Set as a file every layout so a font change reaches the caption. The sand, one step under the band and
+    -- in the name's own case: a caption names the contents, so it takes the content ink while the band above
+    -- it takes the structure one, and the theme's accent is never a heading. HeadingInk still holds the hue
+    -- off the item palette, though neither of these inks lands near it.
     label:SetFont(self.fontPath or ns.Fonts:Current(), ns.HeadSize(FONT - 4), ns.OutlineFlags())
-    label:SetTextColor(ns.HeadingInk("accent"))
+    label:SetTextColor(ns.HeadingInk("ink"))
     -- No tally beside a caption any more. The cells under it already say how many things there are, and a
     -- parenthesised number set in the caption's own ink read as a second heading on every section. The
     -- pool entry is hidden on every pass rather than left alone, so a build that printed one clears it.
@@ -3702,6 +3733,7 @@ function Bags:CurrencyPlace(size, gap, gridH, light)
 end
 
 function Bags:Resize(contentH)
+  self.contentH = contentH
   local seam = ns.SeamWatch(self.frame)
   local gw = gridWidth(self.pxSize or self.iconSize, self.cols, self.pxGap or self.gap)
   ns.SnapSize(self.content, gw, contentH)

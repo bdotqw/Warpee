@@ -97,14 +97,50 @@ local function makeGhost(parent)
   base:SetAllPoints(g)
   g.bgBase = base
   ns.PaintGhostBg(g)
-  ns.MarkPlus(g)
-  ns.TintMarkX(g, "faint")
+  -- No drawn mark on a free seat: the row stands on its plates and their line, and a plus on every one of them
+  -- read as a column of signs rather than as the rest of the rail. The plate itself is the invitation to drop.
+  -- The ring of a cell that carries a pin is a frame of its own and no longer the backdrop's edge. The fill
+  -- of a cell is a texture of the same window layer as that edge and covered it, so a ghost of a piece that
+  -- was not with you stood with no gold line at all. A child frame draws over every texture its parent owns,
+  -- which is what makes this line unburiable by the art, and it sits at level +20, under the row's catchers
+  -- (+30), which own the mouse.
+  local ring = CreateFrame("Frame", nil, g, "BackdropTemplate")
+  ring:SetPoint("TOPLEFT", g, "TOPLEFT", 0, 0)
+  ring:SetPoint("BOTTOMRIGHT", g, "BOTTOMRIGHT", 0, 0)
+  ring:SetFrameLevel(g:GetFrameLevel() + 20)
+  ns.PixelBackdrop(ring)
+  ns.SetBg(ring, 0, 0, 0, 0)
+  ns.SetEdge(ring, 0, 0, 0, 0)
+  ring:Hide()
+  g.ring = ring
+  -- The pin's state is the ring's colour, and the ring is the only thing that answers to it: the backdrop
+  -- keeps the seat's own line under it, so a cell that comes out of the quiet state has nothing to paint
+  -- back and the pass that placed the pin has already set the key.
+  g.PaintRing = function(s)
+    -- A pin's ring never depends on the seat's quiet state: a seat with no pin has no key anyway, and the
+    -- quiet pass that hides an empty plate must not be able to leave a ghost of a real piece bare.
+    local key = s.wpePinEdge or nil
+    if key then
+      ns.SetEdge(s.ring, Theme:C(key))
+      s.ring:Show()
+    else
+      s.ring:Hide()
+    end
+  end
+  g.SetRing = function(s, key)
+    s.wpePinEdge = key
+    s:PaintRing()
+  end
   -- One tracker per frame: Theme:Track keeps a single painter, so background,
-  -- edge and mark tint ride together or the later call eats the earlier one.
+  -- edge and ring ride together or the later call eats the earlier one.
   Theme:Track(g, function(s)
     ns.PaintGhostBg(s)
-    ns.SetEdge(s, Theme:C("emptyLine"))
-    ns.TintMarkX(s, "faint")
+    if s.wpeQuiet then
+      ns.SetEdge(s, 0, 0, 0, 0)
+    else
+      ns.SetEdge(s, Theme:C("emptyLine"))
+    end
+    s:PaintRing()
   end)
   local ic = g:CreateTexture(nil, "ARTWORK")
   ic:SetPoint("TOPLEFT", 1, -1)
@@ -112,17 +148,45 @@ local function makeGhost(parent)
   ic:SetTexCoord(0.08, 0.92, 0.08, 0.92)
   ic:SetDesaturated(true)
   g.icon = ic
-  -- The drawn plus is the mark an empty cell invites a drop with, and it is fitted to the box the
-  -- ghost turns out to have, not to the size it was asked for: the row sizes a cell to whole
-  -- pixels, and the mark reads that size back so its bars land on the grid (see FitMarkPlus).
-  ns.ShowMark(g, ns.GhostPlus())
-  g.plus = true
+  -- A free seat is a place to drop, and its plate and edge are that place's sign, not the window's rest: eight
+  -- of them between the pins read as eight holes, which is what the row looked like. SetQuiet hides the two,
+  -- and the row shows the frame itself only while something is being placed (see Fav:Apply and Fav:Places).
+  -- Never called on a ghost that carries a pin, whose own art is the pin and not the seat.
+  g.SetQuiet = function(s, on)
+    s.wpeQuiet = on and true or nil
+    s.bg:SetShown(not s.wpeQuiet)
+    s.bgBase:SetShown(not s.wpeQuiet)
+    if s.wpeQuiet then
+      ns.SetEdge(s, 0, 0, 0, 0)
+    elseif not s.wpePinEdge then
+      -- A seat that comes back from quiet is a place again: its own line. It had none put back before, so a
+      -- free seat of the grid wore a plate with no rim.
+      ns.SetEdge(s, Theme:C("emptyLine"))
+    end
+    s:PaintRing()
+    -- Nothing is painted back here. A cell that comes out of the quiet state has had its edge painted by
+    -- ns.PaintPin on this very pass, and it is that colour the row wants: the gold of "not with you" or the
+    -- blue of "worn" for a ghost that carries a pin, the empty seat's line for one that does not. Setting the
+    -- seat's own line here overwrote the pin's gold on every refresh, which is why the bags' ghosts wore no
+    -- orange ring while the pocket's did.
+  end
   return g
 end
 ns.SlotGhost = makeGhost
 
 local function tipFor(c, index)
   local pin = Fav:List()[index]
+  -- The category view keeps its free seats only while something is in hand, but the pointer can already be
+  -- resting on one when the row goes quiet: a plate that answers with the row's own name and "drag an item
+  -- here" is a tooltip for the void. A title for a cell with no item in it belongs to the grid, where an
+  -- empty seat is part of the row you are reading.
+  if not pin then
+    local bags = Fav.args and Fav.args.bags
+    if bags and bags.CatMode and bags:CatMode() then
+      GameTooltip:Hide()
+      return
+    end
+  end
   GameTooltip:SetOwner(c, "ANCHOR_RIGHT")
   if pin then
     local b = Fav.slots[index]
@@ -375,6 +439,8 @@ function Fav:Lift(index)
   local pin = self:List()[index]
   if not pin then return end
   self.moving = index
+  -- Our own pin is on its way to another seat: the free ones stand while it is in the air.
+  self:Places(true)
   local b = self.slots[index]
   local live = (b and b.favBag) and true or false
   if b then ns.SetSlotHighlight(b, true) end
@@ -407,6 +473,7 @@ function Fav:Drop()
   local from = self.moving
   self.moving = nil
   if not from then return end
+  self:Places(GetCursorInfo() ~= nil)
   local b = self.slots[from]
   if b then ns.SetSlotHighlight(b, false) end
   favSound("drop", b and b.favBag, b and b.favSlot)
@@ -606,44 +673,102 @@ end
 function Fav:Refresh()
   local a = self.args
   if a and a.bags and a.bags.frame and a.bags.frame:IsShown() then
-    self:Apply(a.bags, a.x, a.top, a.size, a.gap)
+    local bags = a.bags
+    local h = self:Apply(bags, a.x, a.top, a.size, a.gap)
+    -- The row's own height moved: an empty band over the categories gives up the cells it kept for a
+    -- drag, and takes them back when one arrives. Only the gap between the header and the grid changed,
+    -- so the window is settled from the row's own arithmetic (see Bags:SyncRows) instead of a full pass.
+    -- The event that owns the change -- a bag update on the drag that seats a pin, or the next full layout
+    -- -- still draws the picture; this only keeps the page from stepping while the cursor is up.
+    if bags.favH ~= h and bags.SyncRows then
+      bags.favH = h
+      bags:SyncRows()
+    end
   end
+end
+
+-- The row's free seats are places, and a place is worth drawing only while something is being put in one.
+-- With no drag in flight the row is just the pins the player put there -- six icons, then nothing, then the
+-- two at the end -- instead of a run of plates counting out the columns the bags happen to be set to. While an
+-- item rides the cursor (a drag out of the bags, or a pin lifted out of this row) every free seat shows its
+-- plate and edge again, so a drop still reads as "into this one", and the catchers come back with the seats.
+function Fav:Places(on)
+  on = on and true or nil
+  if self.places == on then return end
+  self.places = on
+  local bags = self.args and self.args.bags
+  -- The grid's rail does not follow the cursor: it is the rest of the line the cells below stand on, and it stays
+  -- drawn whatever is in hand. So the dress pass is the category view's alone, and in the grid it writes nothing
+  -- -- a quiet flag left by a pass that ran while the window was still grouping outlived every layout after it.
+  if not (bags and bags.CatMode and bags:CatMode()) then return end
+  local list = self:List()
+  -- A row with nothing pinned stands one caption line and the gap under it over the categories, its head at
+  -- the foot of that line, and grows to hold the seats as they arrive, the head climbing to the top: the row's
+  -- own pass puts both where they belong and reports the height it settled on (see Apply and Fav:Refresh), so
+  -- this one only asks for it when the state flips. It is the row's own pass and never a layout of the window
+  -- -- the page is settled from the row's height alone (see Bags:SyncRows), so nothing under it is restated or
+  -- moved by a point.
+  local bare = (not on) and true or nil
+  if bare then
+    for i = 1, (self.max or 0) do
+      if list[i] then bare = nil; break end
+    end
+  end
+  if (self.bare and true or false) ~= (bare and true or false) then
+    self.bare = bare
+    self:Refresh()
+    return
+  end
+  for i = 1, (self.max or 0) do
+    local g = self.ghosts[i]
+    if g and not list[i] then g:SetQuiet(not on) end
+  end
+end
+
+-- The row's two heights: the caption's own line, and that line with the seats and the six under them. One
+-- function so the row and the page cannot disagree about what the row is worth -- the page sizes itself from
+-- the number Fav:Apply returns, and a caption-only figure there pulled the grid up under the cells. The bare
+-- band keeps the caption's line and the same gap the caption keeps over its cells, so the accent line sits
+-- under the text the way the first row of cells would, instead of pressed against the descenders.
+local function rowHeights(d, size)
+  local head = ns.HeadSize(d.labelH) + d.labelGap
+  return head, head + size + 6, head + d.labelGap
 end
 
 function Fav:Apply(bags, x, top, size, gap)
   if not (bags and bags.frame) then return 0 end
   local frame = bags.frame
   local d = ns.Density(size)
+  local headH, fullH, bareH = rowHeights(d, size)
   self.args = { bags = bags, x = x, top = top, size = size, gap = gap }
   -- Our own drag holds the item itself, and pickup fires BAG_UPDATE_DELAYED at once: a scan taken
   -- then reads the bags without it and paints the pin's cell as a ghost for the rest of the drag.
   -- The item is not gone, it is on the cursor. The drop clears the cursor and asks again -- the
   -- frame-late pass in Drop, and PinFromCursor for a drop on a cell -- so waiting loses nothing.
   if self.lifted and CursorHasItem() then
-    return ns.HeadSize(d.labelH) + d.labelGap + size + 6
+    return fullH
   end
   if not self:Enabled() then
     self:Hide()
     return 0
   end
   if not self.label then
-    -- The section names in the grid are accent (see the layout's SetTextColor), and these two are
-    -- typographic peers of them: same face, same FONT - 4, same one word above a run of cells. Left at
-    -- dim they were the only grey heads in a window painted in accent and azure, which read as a
-    -- switched-off control rather than a caption. The ink is the sections' own, softened by alpha --
-    -- the standing rule here is the same colour quieter, never a second colour -- so the four section
-    -- heads still lead the two list heads above them.
-    local fs = Theme:Label(frame, 11, "accent")
-    fs:SetAlpha(0.85)
+    -- The section names in the grid take the same ink (see the layout's SetTextColor), and these two are
+    -- typographic peers of them: same face, same FONT - 4, same one word above a run of cells. Left at dim
+    -- they were the only grey heads in a window painted in ink and steel, which read as a switched-off
+    -- control rather than a caption; the accent they used to wear was the loudest ink on the page, ten times
+    -- over. The ink at full strength, not the accent at 0.85: the pair was measured at 5.5:1, and an alpha
+    -- over it would put a caption back under the line it was picked to clear.
+    local fs = Theme:Label(frame, 11, "ink")
     fs:SetJustifyH("LEFT")
     ns.LocalText(fs, "Favorites")
     self.label = fs
   end
   self.label:SetFont(bags.fontPath or ns.Fonts:Current(), ns.HeadSize(d.font - 4), ns.OutlineFlags())
-  -- The ink the captions below are painted with, not the raw accent: HeadingInk lifts a hue that would
-  -- read as an item number under it, and a head left at the saturated accent beside lifted captions is
-  -- the one blue left on the page.
-  self.label:SetTextColor(ns.HeadingInk("accent"))
+  -- The ink the captions below are painted with, never the raw theme colour: HeadingInk lifts a hue that
+  -- would read as an item number under it, and a head painted some other way would be the one colour on the
+  -- page that belongs to neither level.
+  self.label:SetTextColor(ns.HeadingInk("ink"))
   self.label:ClearAllPoints()
   ns.SnapPoint(self.label, "TOPLEFT", frame, "TOPLEFT", x, -top)
   self.label:Show()
@@ -656,13 +781,10 @@ function Fav:Apply(bags, x, top, size, gap)
     -- search. A word sits on the head's own line, in the head's own font, and nothing has to be fitted.
     local c = ns.CreateTextButton(frame, 10)
     ns.LocalText(c.Text, "Add")
-    -- The head's own faintness: a section head is a label drawn at 0.85 alpha, and a verb beside it at full
-    -- strength reads as the brighter of the two -- a button shouting over its own caption. Same value here,
-    -- so the pair sits on one ink; hover and the disabled state still move the colour, which the alpha does
-    -- not touch.
-    c:SetAlpha(0.85)
-    -- Azure lifted the way the heading beside it is: the word stands on that heading's line, and the two
-    -- hues have to be held off the item numbers by the same rule.
+    -- The addon's action ink at full strength: azure is what a pressable word wears in every other window
+    -- here, so this one control never has to be learned twice, and the sand it wore for a while made it part
+    -- of the caption instead of a way in. Before that it was drawn at 0.85 alpha, which over the window's stone
+    -- came out a washed grey-blue -- neither a colour nor a button.
     c.wpeHeadingInk = true
     c:SetScript("OnClick", function() Fav:OpenPicks() end)
     c:SetOn(true)
@@ -683,10 +805,14 @@ function Fav:Apply(bags, x, top, size, gap)
   local cols = bags.cols or 14
   local n = math.min(cols, MAX_SLOTS)
   if not self.warmed then self:Warm() end
-  local rowY = top + ns.HeadSize(d.labelH) + d.labelGap
+  -- The cells always start under the caption, whatever height the row reports to the page: the bare state
+  -- below shortens only what the row is worth, never where its cells sit.
+  local rowH = fullH
+  local rowY = top + headH
   local list = self:List()
   local last = math.max(self.max or 0, n)
   self.max = last
+  local catMode = (bags.CatMode and bags:CatMode()) and true or false
   local gen = (bags.styleGen or 0) .. ":" .. tostring(bags.fontPath) .. ":" .. size
   local repaint = self.paintKey ~= gen
   self.paintKey = gen
@@ -694,6 +820,25 @@ function Fav:Apply(bags, x, top, size, gap)
   -- adoption rewrites a stale pin in place, and the entry read before the scan would
   -- paint the old item string for a cycle.
   scan()
+  -- Over the category sections an empty row of this one has no band to show at rest: a caption standing at
+  -- the top of a band with no plate in it read as a gap between itself and the accent line under the row. So
+  -- the band gives up the cells it was holding for a drag and keeps the caption's own line plus the gap it
+  -- would keep over its cells, the head taking the foot of that line, one gap over the accent line. The seats
+  -- and their height come back with the item a drag brings (see Fav:Places). The row returns that shorter
+  -- height, and the layout puts the sections exactly that much higher: the whole shift is the row's own,
+  -- nothing under it is restated.
+  self.bare = nil
+  if catMode and not self.places then
+    self.bare = true
+    for i = 1, n do
+      if list[i] then self.bare = nil; break end
+    end
+  end
+  if self.bare then
+    rowH = bareH
+    self.label:ClearAllPoints()
+    ns.SnapPoint(self.label, "BOTTOMLEFT", frame, "TOPLEFT", x, -rowY)
+  end
   local seen = {}
   for i = 1, n do
     local pin = list[i]
@@ -735,7 +880,17 @@ function Fav:Apply(bags, x, top, size, gap)
         -- A ghost is never a search hit, so it wears the row's dim while a query runs; set here too so
         -- one freshly placed mid-search starts dimmed instead of flashing full until the next pass.
         g:SetAlpha((bags.filters and not bags.filters.empty) and 0.20 or 1)
-        g:Show()
+        -- A seat with no pin is quiet unless something is being placed, a ghost that carries one is never
+        -- quiet, since its art is the pin itself. In the grid the row stands on the columns of the cells below
+        -- it, so its free seats are the rest of that rail and stay drawn; over the category sections they read
+        -- as holes between the headings, so there they stand only while something is being placed.
+        -- One argument, the state: `g:SetQuiet(g, x)` is sugar for `g.SetQuiet(g, g, x)`, so the state it read
+        -- was the frame itself -- always true -- and every ghost of the row was painted into the quiet state,
+        -- plate and edge and plus all off, whatever the pass meant to say.
+        g:SetQuiet((not pin) and (not self.places) and catMode)
+        -- The band gives up its cells entirely at rest, so the quiet plates are taken down too: a hidden
+        -- frame at the foot of a one-line band would otherwise hang over the first section's own cells.
+        if self.bare then g:Hide() else g:Show() end
       end
       if b then b.holder:Hide(); b.favBag = nil end
     end
@@ -745,7 +900,9 @@ function Fav:Apply(bags, x, top, size, gap)
       c:ClearAllPoints()
       ns.SnapPoint(c, "TOPLEFT", frame, "TOPLEFT", px, -rowY)
       c.wpeLockable = live or nil
-      c:Show()
+      -- The catcher is the drop target, not art: at rest it has no seat to sit on, and left standing it
+      -- would take the pointer from the first section's cells. It comes back with the seats on a drag.
+      if self.bare then c:Hide() else c:Show() end
     end
   end
   for i = n + 1, last do
@@ -754,12 +911,24 @@ function Fav:Apply(bags, x, top, size, gap)
     if g then g:Hide() end
     if c then c:Hide() end
   end
+  -- The rail is written last, after every other pass in this layout: in the grid a free seat is a place whether
+  -- or not anything is in hand, so nothing left behind earlier -- a quiet flag from the category view, a frame
+  -- hidden by the tail -- can keep the row from reading as the line of cells it stands on.
+  if not catMode then
+    for i = 1, n do
+      local g = self.ghosts[i]
+      if g then
+        if g.wpeQuiet then g:SetQuiet(false) end
+        if not list[i] then g:Show() end
+      end
+    end
+  end
   -- An unchanged item takes the early return in UpdateItemButton, which also skips its
   -- cooldown, so a cooldown that started while this row was closed is never seen here
   -- until the next cooldown event. One pass after placing the cells closes that gap,
   -- and the cached start and duration keep an unchanged one nearly free.
   self:Cooldowns()
-  return ns.HeadSize(d.labelH) + d.labelGap + size + 6
+  return rowH
 end
 
 local ev = CreateFrame("Frame")
@@ -771,7 +940,15 @@ ev:RegisterEvent("EQUIPMENT_SETS_CHANGED")
 ev:RegisterEvent("EQUIPMENT_SWAP_FINISHED")
 ev:RegisterEvent("PLAYER_REGEN_ENABLED")
 ev:RegisterEvent("ITEM_CHANGED")
+ev:RegisterEvent("CURSOR_CHANGED")
 ev:SetScript("OnEvent", function(_, event, a1, a2)
+  -- The row's free seats follow the cursor: they stand while something is being carried and go quiet when it
+  -- is put down. Nothing else about a seat moves -- the catcher is never hidden -- so this is a dress pass and
+  -- not a layout one.
+  if event == "CURSOR_CHANGED" then
+    Fav:Places(GetCursorInfo() ~= nil)
+    return
+  end
   if event == "PLAYER_REGEN_ENABLED" then
     Fav:Flush()
     return

@@ -1630,6 +1630,9 @@ end
 -- window opened over it.
 function Cats:CaptureMemory(buckets, holes)
   local mem = {}
+  -- The fold this order was drawn under, read back by the next pass: an order taken from a picture
+  -- folded one way says nothing about a picture folded the other (see the guard in bucketsCore).
+  mem.lifted = Cats.foldLifted
   for _, b in ipairs(buckets or {}) do
     if not b.empty then
       local list = {}
@@ -2040,6 +2043,15 @@ local function bucketsCore(snap, snapMode, bagList, reagentBag, memory)
   -- both file through bucketsCore.
   Cats.foldLifted = (WarpeeDB and WarpeeDB.catCombine and split) and true or nil
   local combine = (WarpeeDB and WarpeeDB.catCombine and not split) and true or false
+  -- A pass that changed the fold since the memory was taken is a rebuild, not a removal. A folded
+  -- picture draws one cell per item id and hides the other physical stacks of it; a lifted one draws
+  -- them all. Reconciling across the two reads every stack the fold hid as a piece that left -- the
+  -- folded entries are the only ones this pass filed, so they are all `live` holds -- and holds a hole
+  -- over it, which is what left a crosshair behind every time a stack-splitting window closed and
+  -- Combine stacks folded the lifted picture back. The lift the other way round leaves the same mark
+  -- over the folded cell it dissolved. The other picture's order is dropped here and this pass's own
+  -- is captured with the fold state it was drawn under.
+  if memory and memory.lifted ~= Cats.foldLifted then memory = nil end
   -- One buckets pass files a slot from its meta whatever built it: a live container reads it straight,
   -- a snapshot rebuilds the same meta from the record the Vault kept. The sort keys ride on the slot
   -- entry, read off the scratch meta now, since the meta is reused on the next slot and would be gone

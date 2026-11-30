@@ -882,21 +882,21 @@ function Pocket:Build()
   self.lockBtn = lock
 
   -- The same ink as the bags row: the pocket's Recent head is the same caption over the same kind of
-  -- cells, and a grey one beside an accent title read as something switched off.
-  local rec = Theme:Label(w, 11, "accent")
-  rec:SetAlpha(0.85)
+  -- cells, and a grey one beside a coloured title read as something switched off.
+  local rec = Theme:Label(w, 11, "ink")
   rec:SetJustifyH("LEFT")
   ns.LocalText(rec, "Recent")
   -- The same ink the bags' heads and captions take, kept on the theme and not only set in Layout: the
-  -- pocket has no restyle pass of its own, so a head painted only at layout time would hold the raw
-  -- accent beside lifted captions until the window was reopened.
-  Theme:Track(rec, function(s) s:SetTextColor(ns.HeadingInk("accent")) end)
+  -- pocket has no restyle pass of its own, so a head painted only at layout time would hold the raw theme
+  -- colour beside lifted captions until the window was reopened.
+  Theme:Track(rec, function(s) s:SetTextColor(ns.HeadingInk("ink")) end)
   rec:Hide()
   self.recLabel = rec
 
   local clr = ns.CreateTextButton(w, 10)
   ns.LocalText(clr.Text, "Clear")
-  -- Same ink as the bags' own Clear and the Recent head it stands beside.
+  -- Same ink as the bags' own Clear: the action's azure, at full strength, with the off state grey when there
+  -- is nothing to clear.
   clr.wpeHeadingInk = true
   clr:SetScript("OnClick", function(s)
     if s.wpeOn and ns.Recent then ns.Recent:Wipe() end
@@ -1157,7 +1157,7 @@ function Pocket:Layout()
   if recOn then
     self.recLabel:SetFont(path, ns.HeadSize(FONT - 4), ns.OutlineFlags())
     -- The bags' own caption ink: same lift, so the pocket's head matches the window's list heads.
-    self.recLabel:SetTextColor(ns.HeadingInk("accent"))
+    self.recLabel:SetTextColor(ns.HeadingInk("ink"))
     self.recLabel:ClearAllPoints()
     ns.SnapPoint(self.recLabel, "TOPLEFT", w, "TOPLEFT", PAD, -y)
     self.recLabel:Show()

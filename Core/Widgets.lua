@@ -17,6 +17,26 @@ function ns.MouseFoci()
   return nil
 end
 
+-- A frame's parent, read through the client's own guard. A region under the pointer is not always ours: a UI
+-- widget's bar, a secure frame, anything the game owns can be the focus (the client's own docs make it a
+-- precondition of some APIs that "all mouse foci are not forbidden"), and a forbidden object refuses every
+-- method call from a tainted addon -- "attempt to access forbidden object from code tainted by an AddOn" --
+-- which took the bags window down mid-layout when the pointer happened to rest on a widget bar while a pass
+-- repainted the cells. A step can fail for two reasons: the frame itself is forbidden, or its parent is (the
+-- client raises on GetParent rather than handing a forbidden object out).
+--
+-- The wiki's sanctioned query, IsForbidden(), is not usable as the guard here: on 12.x its return is tied to
+-- the ObjectSecurity secret aspect, so in exactly the combat states where such frames appear tainted code may
+-- not branch on the boolean it gives back. Catching the call itself answers both cases and cannot be turned
+-- into a secret. Nothing of ours ever hangs under a forbidden frame, so a walk that cannot read a parent has
+-- already left our tree and answers nil: the same "no" the caller would have got a step later.
+function ns.ParentOf(f)
+  if not (f and f.GetParent) then return nil end
+  local ok, p = pcall(f.GetParent, f)
+  if ok then return p end
+  return nil
+end
+
 local TRI = {
   up    = { { 1, 1, 0 }, { 3, -1, 0 } },
   down  = { { 2, 1, 0 }, { 4, -1, 0 } },

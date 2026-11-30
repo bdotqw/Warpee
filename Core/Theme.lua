@@ -15,6 +15,27 @@ local SHARED = {
   dim        = { 0.604, 0.639, 0.690, 1.00 },
   faint      = { 0.392, 0.427, 0.482, 1.00 },
   azure      = { 0.435, 0.706, 0.831, 1.00 },
+  -- The two inks that name things, one per level. `band` is structure: the group heading over a band of
+  -- sections, the largest word on the page and the only one in capitals, in a cool steel. `ink` is content:
+  -- every section caption below it and the two list heads (Favorites, Recent) above them, in a warm sand.
+  -- The sand carries real chroma (0.70, hue 42): at 0.30 it came out beige with a blush, a colour nobody
+  -- would call sand, and every caption on the page went dusty with it; at 0.55 it was still drab beside a
+  -- gold accent, because the accent's own chroma is around there -- 0.70 is what reads as the palette's
+  -- gold on the warm themes while staying a name on the cold ones.
+  -- Two levels told apart by temperature rather than by loudness, which is what the accent could not do: it
+  -- is the most saturated ink in a palette, and set ten times on one page it became the page's noise (reef's
+  -- measures 3.3:1 on its own panel, meadow's 4.1, the class-colour theme's class blue 4.4), so a caption had
+  -- to be looked for instead of read. The accent is a state now -- hover, active, the title, the wash -- and
+  -- never a heading. Both inks are set at 5.5:1 against panelHi, the lightest plate a name can stand on, and
+  -- not against bg or panel: the skinned themes paint the client's stone over the panel, a capture of the bags
+  -- measured that stone #514942, and an ink picked against panel alone read at 3.4:1 there -- fine in the
+  -- arithmetic and dim on the screen, which is how the first pass of this went wrong. The 5.5 is a real 5.5
+  -- on the stone, above the 4.5 a small caption needs and level with dim, so a caption leads its cells
+  -- without outshouting the names in them. Each theme carries its own pair, a step apart like its azure,
+  -- rather than fourteen thresholds computed at run time. Neither lands near an item quality hue (0.35 and
+  -- further), so HeadingInk's lift never fires on them and stays the guard for anything chromatic.
+  band       = { 0.490, 0.621, 0.771, 1.00 },
+  ink        = { 0.769, 0.579, 0.136, 1.00 },
   reagent    = { 0.353, 0.804, 0.616, 1.00 },
   -- The two inks of the client's extra containers: a bronze-gold for the quiver or ammo pouch and a soft
   -- violet for the keyring, each naming one container wherever it stands -- the caption over its run and the
@@ -48,6 +69,7 @@ Theme.THEMES = {
     stroke = { 0.188, 0.180, 0.294, 1 }, strokeSoft = { 0.145, 0.141, 0.227, 1 },
     accent = { 0.918, 0.706, 0.325, 1 }, accentInk = { 0.965, 0.835, 0.596, 1 },
     text = { 0.925, 0.918, 0.949, 1 }, dim = { 0.643, 0.627, 0.694, 1 },
+    band = { 0.490, 0.621, 0.771, 1 }, ink = { 0.769, 0.579, 0.136, 1 },
     faint = { 0.435, 0.420, 0.494, 1 }, emptyLine = { 0.322, 0.259, 0.408, 1 },
     azure = { 0.451, 0.667, 0.902, 1 }, reagent = { 0.353, 0.804, 0.616, 1 },
     ammo = { 0.702, 0.510, 0.255, 1 } },
@@ -57,6 +79,7 @@ Theme.THEMES = {
     stroke = { 0.155, 0.175, 0.195, 1 }, strokeSoft = { 0.096, 0.106, 0.120, 1 },
     accent = { 0.353, 0.851, 0.878, 1 }, accentInk = { 0.588, 0.925, 0.941, 1 },
     text = { 0.902, 0.918, 0.933, 1 }, dim = { 0.588, 0.616, 0.647, 1 },
+    band = { 0.436, 0.581, 0.747, 1 }, ink = { 0.719, 0.541, 0.127, 1 },
     faint = { 0.376, 0.400, 0.427, 1 }, emptyLine = { 0.224, 0.243, 0.267, 1 },
     azure = { 0.376, 0.596, 0.910, 1 }, reagent = { 0.416, 0.855, 0.573, 1 } },
   blood = { label = "Blood",
@@ -65,6 +88,7 @@ Theme.THEMES = {
     stroke = { 0.360, 0.150, 0.165, 1 }, strokeSoft = { 0.260, 0.105, 0.115, 1 },
     accent = { 0.949, 0.320, 0.520, 1 }, accentInk = { 0.973, 0.600, 0.680, 1 },
     text = { 0.949, 0.910, 0.910, 1 }, dim = { 0.706, 0.627, 0.627, 1 },
+    band = { 0.497, 0.626, 0.774, 1 }, ink = { 0.776, 0.584, 0.137, 1 },
     faint = { 0.494, 0.427, 0.427, 1 }, emptyLine = { 0.337, 0.239, 0.243, 1 },
     azure = { 0.847, 0.588, 0.353, 1 }, reagent = { 0.400, 0.827, 0.612, 1 },
     -- This palette's own azure is already a sand-gold, so the bronze goes coppery to stay its own thing.
@@ -75,6 +99,7 @@ Theme.THEMES = {
     stroke = { 0.271, 0.306, 0.380, 1 }, strokeSoft = { 0.208, 0.235, 0.294, 1 },
     accent = { 0.320, 0.870, 0.790, 1 }, accentInk = { 0.600, 0.940, 0.880, 1 },
     text = { 0.882, 0.902, 0.937, 1 }, dim = { 0.639, 0.678, 0.745, 1 },
+    band = { 0.625, 0.721, 0.831, 1 }, ink = { 0.869, 0.685, 0.256, 1 },
     faint = { 0.451, 0.490, 0.561, 1 }, emptyLine = { 0.310, 0.349, 0.427, 1 },
     azure = { 0.400, 0.549, 0.729, 1 }, reagent = { 0.545, 0.831, 0.729, 1 } },
   forest = { label = "Forest",
@@ -83,6 +108,7 @@ Theme.THEMES = {
     stroke = { 0.190, 0.330, 0.240, 1 }, strokeSoft = { 0.125, 0.227, 0.165, 1 },
     accent = { 0.878, 0.702, 0.416, 1 }, accentInk = { 0.937, 0.827, 0.627, 1 },
     text = { 0.906, 0.929, 0.914, 1 }, dim = { 0.635, 0.686, 0.651, 1 },
+    band = { 0.595, 0.699, 0.818, 1 }, ink = { 0.858, 0.658, 0.193, 1 },
     faint = { 0.443, 0.494, 0.459, 1 }, emptyLine = { 0.243, 0.337, 0.278, 1 },
     azure = { 0.400, 0.670, 0.940, 1 }, reagent = { 0.451, 0.878, 0.812, 1 },
     ammo = { 0.702, 0.510, 0.255, 1 } },
@@ -92,6 +118,7 @@ Theme.THEMES = {
     stroke = { 0.224, 0.176, 0.294, 1 }, strokeSoft = { 0.180, 0.150, 0.230, 1 },
     accent = { 0.910, 0.545, 0.835, 1 }, accentInk = { 0.949, 0.769, 0.918, 1 },
     text = { 0.925, 0.886, 0.957, 1 }, dim = { 0.686, 0.627, 0.757, 1 },
+    band = { 0.509, 0.635, 0.779, 1 }, ink = { 0.787, 0.592, 0.139, 1 },
     faint = { 0.478, 0.427, 0.553, 1 }, emptyLine = { 0.310, 0.276, 0.392, 1 },
     azure = { 0.400, 0.667, 0.941, 1 }, reagent = { 0.400, 0.870, 0.690, 1 },
     -- A shade deeper than the shared violet: this palette's secondary ink is itself a pale lilac.
@@ -102,6 +129,7 @@ Theme.THEMES = {
     stroke = { 0.451, 0.404, 0.325, 1 }, strokeSoft = { 0.361, 0.325, 0.267, 1 },
     accent = { 0.859, 0.651, 0.325, 1 }, accentInk = { 0.937, 0.831, 0.588, 1 },
     text = { 0.965, 0.949, 0.906, 1 }, dim = { 0.741, 0.718, 0.663, 1 },
+    band = { 0.734, 0.802, 0.880, 1 }, ink = { 0.909, 0.781, 0.482, 1 },
     faint = { 0.545, 0.522, 0.475, 1 },
     emptyLine = { 0.300, 0.280, 0.250, 1.00 },
     azure = { 0.478, 0.729, 0.906, 1 }, reagent = { 0.353, 0.804, 0.616, 1 },
@@ -112,6 +140,7 @@ Theme.THEMES = {
     stroke = { 0.302, 0.290, 0.263, 1 }, strokeSoft = { 0.278, 0.267, 0.243, 1 },
     accent = { 0.918, 0.741, 0.404, 1 }, accentInk = { 0.961, 0.867, 0.647, 1 },
     text = { 0.949, 0.945, 0.937, 1 }, dim = { 0.741, 0.733, 0.714, 1 },
+    band = { 0.634, 0.728, 0.836, 1 }, ink = { 0.872, 0.694, 0.276, 1 },
     faint = { 0.525, 0.518, 0.498, 1 }, emptyLine = { 0.278, 0.271, 0.255, 1 },
     azure = { 0.478, 0.729, 0.906, 1 }, reagent = { 0.353, 0.804, 0.616, 1 },
     ammo = { 0.702, 0.510, 0.255, 1 } },
@@ -123,6 +152,7 @@ Theme.THEMES = {
     stroke = { 0.330, 0.330, 0.330, 1.000 }, strokeSoft = { 0.220, 0.220, 0.220, 1.000 },
     accent = { 0.090, 0.520, 0.820, 1.000 }, accentInk = { 0.350, 0.650, 0.950, 1.000 },
     text = { 0.900, 0.900, 0.900, 1.000 }, dim = { 0.600, 0.600, 0.600, 1.000 },
+    band = { 0.508, 0.635, 0.779, 1.000 }, ink = { 0.786, 0.592, 0.139, 1.000 },
     faint = { 0.400, 0.400, 0.400, 1.000 }, emptyLine = { 0.230, 0.230, 0.230, 1.000 },
     azure = { 0.090, 0.520, 0.820, 1.000 }, reagent = { 0.400, 0.800, 0.600, 1.000 } },
   abyss = { label = "Abyss",
@@ -131,6 +161,7 @@ Theme.THEMES = {
     stroke = { 0.100, 0.260, 0.310, 1 }, strokeSoft = { 0.070, 0.195, 0.238, 1 },
     accent = { 0.949, 0.420, 0.350, 1 }, accentInk = { 0.973, 0.680, 0.600, 1 },
     text = { 0.878, 0.910, 0.925, 1 }, dim = { 0.576, 0.643, 0.678, 1 },
+    band = { 0.517, 0.641, 0.783, 1 }, ink = { 0.795, 0.598, 0.140, 1 },
     faint = { 0.376, 0.443, 0.478, 1 }, emptyLine = { 0.110, 0.271, 0.322, 1 },
     azure = { 0.340, 0.660, 0.920, 1 }, reagent = { 0.353, 0.804, 0.667, 1 } },
   harbor = { label = "Harbor",
@@ -139,6 +170,7 @@ Theme.THEMES = {
     stroke = { 0.230, 0.330, 0.450, 1.000 }, strokeSoft = { 0.180, 0.260, 0.355, 1.000 },
     accent = { 0.920, 0.740, 0.450, 1.000 }, accentInk = { 0.960, 0.830, 0.600, 1.000 },
     text = { 0.950, 0.960, 0.990, 1.000 }, dim = { 0.680, 0.720, 0.790, 1.000 },
+    band = { 0.684, 0.765, 0.858, 1.000 }, ink = { 0.891, 0.737, 0.380, 1.000 },
     faint = { 0.500, 0.550, 0.630, 1.000 }, emptyLine = { 0.260, 0.340, 0.430, 1.000 },
     azure = { 0.220, 0.620, 0.880, 1.000 }, reagent = { 0.350, 0.720, 0.550, 1.000 } },
   velvet = { label = "Velvet",
@@ -147,6 +179,7 @@ Theme.THEMES = {
     stroke = { 0.380, 0.205, 0.300, 1.000 }, strokeSoft = { 0.300, 0.170, 0.240, 1.000 },
     accent = { 0.920, 0.750, 0.450, 1.000 }, accentInk = { 0.960, 0.840, 0.600, 1.000 },
     text = { 0.950, 0.920, 0.940, 1.000 }, dim = { 0.720, 0.650, 0.690, 1.000 },
+    band = { 0.582, 0.690, 0.812, 1.000 }, ink = { 0.853, 0.646, 0.165, 1.000 },
     faint = { 0.530, 0.460, 0.510, 1.000 }, emptyLine = { 0.310, 0.220, 0.270, 1.000 },
     azure = { 0.420, 0.620, 0.900, 1.000 }, reagent = { 0.400, 0.780, 0.550, 1.000 } },
   meadow = { label = "Meadow",
@@ -155,6 +188,7 @@ Theme.THEMES = {
     stroke = { 0.210, 0.350, 0.190, 1.000 }, strokeSoft = { 0.165, 0.275, 0.150, 1.000 },
     accent = { 0.880, 0.420, 0.250, 1.000 }, accentInk = { 0.940, 0.630, 0.460, 1.000 },
     text = { 0.930, 0.950, 0.910, 1.000 }, dim = { 0.680, 0.730, 0.670, 1.000 },
+    band = { 0.645, 0.736, 0.840, 1.000 }, ink = { 0.876, 0.703, 0.298, 1.000 },
     faint = { 0.500, 0.550, 0.490, 1.000 }, emptyLine = { 0.240, 0.330, 0.220, 1.000 },
     azure = { 0.500, 0.600, 0.880, 1.000 }, reagent = { 0.400, 0.800, 0.580, 1.000 },
     -- Lifted a little away from this palette's own azure, which is the nearest violet in the kit.
@@ -165,6 +199,7 @@ Theme.THEMES = {
     stroke = { 0.073, 0.342, 0.365, 1.000 }, strokeSoft = { 0.090, 0.250, 0.270, 1.000 },
     accent = { 0.793, 0.309, 0.459, 1.000 }, accentInk = { 0.822, 0.477, 0.565, 1.000 },
     text = { 0.919, 0.948, 0.951, 1.000 }, dim = { 0.611, 0.663, 0.668, 1.000 },
+    band = { 0.634, 0.728, 0.836, 1.000 }, ink = { 0.872, 0.694, 0.277, 1.000 },
     faint = { 0.389, 0.454, 0.460, 1.000 }, emptyLine = { 0.150, 0.300, 0.310, 1.000 },
     azure = { 0.350, 0.600, 0.900, 1.000 }, reagent = { 0.353, 0.804, 0.616, 1.000 } },
 }

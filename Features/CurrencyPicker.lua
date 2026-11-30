@@ -209,7 +209,7 @@ function Pick:Row(i)
     local lit = s:IsMouseOver()
     if lit and GetMouseFocus then
       local f = GetMouseFocus()
-      if not (f == s or (f and f.GetParent and f:GetParent() == s)) then lit = nil end
+      if not (f == s or (f and ns.ParentOf(f) == s)) then lit = nil end
     end
     s.hl:SetAlpha(lit and 1 or PLATE)
   end
