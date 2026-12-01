@@ -1,8 +1,9 @@
-## Interface: 120105, 16001
+## Interface: 120105, 120107, 16001
+## ExcludeLoadGameType: wowhack
 ## Title: Warpee
 ## Notes: One-bag inventory with categories, snapshots and smart selling
 ## Author: Naavo
-## Version: 14.4
+## Version: 14.5
 ## SavedVariables: WarpeeDB
 ## X-Category: Inventory
 ## IconTexture: Interface\AddOns\Warpee\Media\Icons\logo.tga

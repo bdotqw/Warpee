@@ -1038,7 +1038,11 @@ local BADGES = {
   -- The coin and the padlock are two states of one carousel and never share a cell, so they share one
   -- badge row. fixed: the badge is the only sign an alt-click landed, so the panel cannot hide it.
   { key = "sell",    n = "Sale mark", tex = true, fixed = true,
-    c = "TOPRIGHT", x = -1, y = -1, s = 0.4, m = 10,
+    -- Half the cell, not two fifths: the padlock's keyhole is the only part of the art that cannot be read
+    -- at 15 points (1.9px of hole, then the client's mip level turns it to mush), and the mark is the one
+    -- badge whose whole meaning rides on that hole. At 0.5 the same art reads at every cell size the grid
+    -- ships, and the coin on the other face of the carousel grows with it, as it always has.
+    c = "TOPRIGHT", x = -1, y = -1, s = 0.5, m = 10,
     t = "A coin on the items you marked for sale. The junk coin sits in the same spot." },
 }
 -- The junk coin is not an editable badge: no chip, no place in the draw order, just a marker toggled in
