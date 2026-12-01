@@ -555,6 +555,22 @@ function Bags:AnchorSearchRow(row2)
   end
 end
 
+-- The signature in the bottom-left corner is a self-credit, not a window title. The plain grid keeps it in
+-- the accent, where it is the only thing on that page wearing one; the grouped view steps it into the steel
+-- the group band wears, so it reads as structure and leaves the accent to the hover and the active state.
+-- A paint rather than a colour key, because the view it follows can move under it: the tracked copy in Build
+-- re-asks the view on a theme pass instead of painting the accent the title was born with.
+function Bags:PaintTitle(fs)
+  fs = fs or self.title
+  if not fs then return end
+  local cat = self:CatMode()
+  if cat then
+    fs:SetTextColor(ns.HeadingInk("band"))
+  else
+    fs:SetTextColor(Theme:C("accent"))
+  end
+end
+
 function Bags:AnchorHeader()
   local top = Theme:TopInset()
   local row1 = ROW1_Y + top + Theme:HeadDrop()
@@ -578,6 +594,8 @@ function Bags:AnchorHeader()
   if self.title then
     self.title:ClearAllPoints()
     ns.SnapPoint(self.title, "BOTTOMLEFT", self.frame, "BOTTOMLEFT", PAD, 6 + Theme:ContentPad("bottom"))
+    -- The view can flip under the title without a theme pass, so the same paint runs with the layout.
+    self:PaintTitle()
   end
   if self.money then
     self.money:ClearAllPoints()
@@ -737,7 +755,11 @@ function Bags:Build()
   local title = Theme:Title(f, FONT, "accent")
   ns.SnapPoint(title, "BOTTOMLEFT", f, "BOTTOMLEFT", PAD, 6 + Theme:ContentPad("bottom"))
   title:SetText(ns.TITLE)
+  -- Replaces the title's own accent track: from here the paint reads the view, so a saved grouped window
+  -- opens steel instead of correcting itself on the first layout.
+  Theme:Track(title, function(fs) Bags:PaintTitle(fs) end)
   self.title = title
+  self:PaintTitle()
 
   local function addTip(btn, txt, extra)
     ns.AddTip(btn, txt, "top", extra)
