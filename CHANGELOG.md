@@ -1,15 +1,15 @@
 # Warpee
 
-## 14.5
+## 14.6
 
 ENG
 
 **Retail / Forever**
 
-- Bump TOC to 12.1.7; addon no longer loads in Talebound mode.
+- Changed, the Warpee signature in the bottom-left corner follows the view: the accent on the plain grid, the steel of the group band in the category view.
 
 RU
 
 **Ритейл / Форель**
 
-- Обновлена версия TOC до 12.1.7; аддон больше не загружается в режиме Talebound.
+- Изменено, подпись Warpee в левом нижнем углу следует за видом: акцент в простой сетке, сталь полосы группы в виде категорий.
