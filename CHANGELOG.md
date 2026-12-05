@@ -1,15 +1,19 @@
 # Warpee
 
-## 14.6
+## 14.7
 
 ENG
 
 **Retail / Forever**
 
-- Changed, the Warpee signature in the bottom-left corner follows the view: the accent on the plain grid, the steel of the group band in the category view.
+- Fixed, the remote warband bank opens on the Warband tab instead of the character bank.
+- Changed, sorting clears the held places (the crosshairs) in the category view, in the bags and in the bank.
+- Changed, the pocket's Recent row now behaves like the bags' row
 
 RU
 
 **Ритейл / Форель**
 
-- Изменено, подпись Warpee в левом нижнем углу следует за видом: акцент в простой сетке, сталь полосы группы в виде категорий.
+- Исправлен удалённый банк отряда: открывается на вкладке «Отряд», а не на личном банке.
+- Изменено, сортировка убирает удерживаемые пустые места (крестики) в виде категорий — и в сумках, и в банке.
+- Изменено, ряд Recent в кармане теперь ведёт себя как ряд в сумках
