@@ -72,7 +72,7 @@ function Welcome:Tile(parent, mode, headKey, descKey)
   t.Repaint = paint
   paint(t)
   Theme:Track(t, paint)
-  local head = Theme:Title(t, HEAD_SZ, "accent")
+  local head = Theme:Title(t, HEAD_SZ, "band")
   ns.SnapPoint(head, "TOPLEFT", t, "TOPLEFT", PAD, -PAD)
   head:SetPoint("RIGHT", t, "RIGHT", -PAD, 0)
   head:SetJustifyH("LEFT")
@@ -112,7 +112,7 @@ function Welcome:Build()
   -- window can be sized to whatever the current language and font actually need.
   self.measure = m:CreateFontString(nil, "ARTWORK")
 
-  local title = Theme:Title(m, TITLE_SZ, "accent")
+  local title = Theme:Title(m, TITLE_SZ, "band")
   ns.SnapPoint(title, "TOPLEFT", m, "TOPLEFT", PAD, -PAD)
   title:SetPoint("RIGHT", m, "RIGHT", -(PAD + 26), 0)
   title:SetJustifyH("LEFT")

@@ -833,7 +833,7 @@ function Pocket:Build()
   ns.EscClose(w)
   ns.PixelJob(w, function(s) ns.AlignToScreen(s) end, "align")
 
-  local title = Theme:Title(w, 14, "accent")
+  local title = Theme:Title(w, 14, "band")
   self.title = title
   paintTitle()
 
@@ -886,10 +886,12 @@ function Pocket:Build()
   local rec = Theme:Label(w, 11, "ink")
   rec:SetJustifyH("LEFT")
   ns.LocalText(rec, "Recent")
+  -- The palette's sand, the same ink the bags' list heads and the category captions take: a list name is not
+  -- an action, and the accent is left to what the player can press.
   -- The same ink the bags' heads and captions take, kept on the theme and not only set in Layout: the
-  -- pocket has no restyle pass of its own, so a head painted only at layout time would hold the raw theme
-  -- colour beside lifted captions until the window was reopened.
-  Theme:Track(rec, function(s) s:SetTextColor(ns.HeadingInk("ink")) end)
+  -- The pocket has no restyle pass of its own, so a head painted only at layout time would hold the old
+  -- theme's sand until the window was reopened.
+  Theme:Track(rec, function(s) s:SetTextColor(Theme:C("ink")) end)
   rec:Hide()
   self.recLabel = rec
 
@@ -932,7 +934,7 @@ function Pocket:Build()
   picks:HookScript("OnHide", function() if ns.Pocket then ns.Pocket:Unhold(picks) end end)
   self.picksFrame = picks
 
-  local ptitle = Theme:Title(picks, 14, "accent")
+  local ptitle = Theme:Title(picks, 14, "band")
   ns.LocalText(ptitle, "Popular")
   self.picksTitle = ptitle
 
@@ -1156,20 +1158,29 @@ function Pocket:Layout()
   local y = head
   if recOn then
     self.recLabel:SetFont(path, ns.HeadSize(FONT - 4), ns.OutlineFlags())
-    -- The bags' own caption ink: same lift, so the pocket's head matches the window's list heads.
-    self.recLabel:SetTextColor(ns.HeadingInk("ink"))
+    -- The bags' own caption ink, the palette's sand, so the pocket's head matches the window's list heads.
+    self.recLabel:SetTextColor(Theme:C("ink"))
     self.recLabel:ClearAllPoints()
     ns.SnapPoint(self.recLabel, "TOPLEFT", w, "TOPLEFT", PAD, -y)
     self.recLabel:Show()
     local capY = y
     y = y + LABEL_H + LABEL_GAP
     local feed = R:Feed(recCount)
+    -- A list with nothing in it gives back the rows it was holding: the caption keeps its own line and the
+    -- gap it would keep over its cells, so it stands one gap over the accent strip, and the pins below come
+    -- up to it. That is the bare band Favorites keeps over the sections (see Features/Favorites.lua): an empty
+    -- row with its cells reserved reads as a plate of holes a caption happens to sit over. The first item
+    -- brings the rows and the strip back down, so the caption climbs with them -- the shift belongs to an
+    -- arrival, not to an open on an empty list.
+    local filled = 0
+    for i = 1, recCount do if feed[i] then filled = filled + 1 end end
+    self.recBare = (filled == 0) or nil
     self.recWipe.Text:SetFont(path, ns.HeadSize(FONT - 5), ns.OutlineFlags())
     self.recWipe:SetSize(math.ceil(self.recWipe.Text:GetStringWidth()) + 8, LABEL_H)
     self.recWipe:ClearAllPoints()
     ns.SnapPoint(self.recWipe, "TOPLEFT", w, "TOPLEFT",
                  PAD + math.ceil(self.recLabel:GetStringWidth()) + 10, -capY)
-    self.recWipe:SetOn(next(feed) ~= nil)
+    self.recWipe:SetOn(filled > 0)
     self.recWipe:Show()
     for i = 1, math.max(recCount, self.recMax or 0) do
       local b, g = self.recSlots[i], self.recGhosts[i]
@@ -1201,19 +1212,16 @@ function Pocket:Layout()
         if g then g:Hide() end
       else
         if b then b.holder:Hide(); b.pkBag, b.wpeForce = nil, nil end
-        if g and i <= recCount then
-          ns.SnapBox(g, size, size)
-          g:ClearAllPoints()
-          ns.SnapPoint(g, "TOPLEFT", w, "TOPLEFT", px, -py)
-          ns.PaintGhostBg(g)
-          g:Show()
-        elseif g then
-          g:Hide()
-        end
+        -- An empty place is nothing here, the way it is in the bags' row: only what the list holds is
+        -- drawn, so a Recent with two items is two cells and not a rack of plates counting out the
+        -- window's columns. The strip under the block already says where the row ends.
+        if g then g:Hide() end
       end
     end
     self.recMax = recCount
-    local blockBottom = y + Layout.GridHeight(recRows, step, size)
+    -- The block's own foot: with nothing in the list the cells row is simply not there, and the strip takes
+    -- its place under the caption. Both branches measure from the caption's line, so the two cannot drift.
+    local blockBottom = y + (self.recBare and 0 or Layout.GridHeight(recRows, step, size))
     local line = self.recLine
     if line then
       ns.PixelLine(line, SEP_H)
@@ -1628,6 +1636,11 @@ function Pocket:Open()
       w:SetPoint("CENTER")
     end
   end
+  -- The row closes its gaps on the way in, while nothing of it is on screen, the way the bags' row does: a
+  -- cell whose piece left keeps its place while the window stands, and reopening on a list with its middle
+  -- missing reads as the list shrinking under the player. A settle that moved anything also makes the warm
+  -- open impossible -- the cells have to be placed again, and Resume places nothing.
+  if ns.Recent and ns.Recent.SettlePocket and ns.Recent:SettlePocket() then keyDirty = true end
   -- The bag window's warm open, in this window's terms: a picture that has not changed is shown, not built. The
   -- layout still runs before the show, the way it always did, so the first open costs no more than it did.
   if self:NeedsLayout() then self:Layout() else self:Resume() end

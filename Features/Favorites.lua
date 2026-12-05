@@ -765,10 +765,10 @@ function Fav:Apply(bags, x, top, size, gap)
     self.label = fs
   end
   self.label:SetFont(bags.fontPath or ns.Fonts:Current(), ns.HeadSize(d.font - 4), ns.OutlineFlags())
-  -- The ink the captions below are painted with, never the raw theme colour: HeadingInk lifts a hue that
-  -- would read as an item number under it, and a head painted some other way would be the one colour on the
-  -- page that belongs to neither level.
-  self.label:SetTextColor(ns.HeadingInk("ink"))
+  -- The palette's sand, the ink the section captions below are painted with: a list head and a category name
+  -- the same level of the page, so they take one colour and one only. The accent is left to what the player
+  -- can act on, and the window title keeps the steel of the group heads.
+  self.label:SetTextColor(Theme:C("ink"))
   self.label:ClearAllPoints()
   ns.SnapPoint(self.label, "TOPLEFT", frame, "TOPLEFT", x, -top)
   self.label:Show()

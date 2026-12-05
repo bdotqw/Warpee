@@ -92,7 +92,7 @@ function factories.catlisthelp(env)
     m:SetScript("OnShow", function(s) placeSheet(s) end)
     m:Hide()
 
-    local title = Theme:Title(m, 14, "accent")
+    local title = Theme:Title(m, 14, "band")
     ns.LocalText(title, "Search words")
     m.title = title
 

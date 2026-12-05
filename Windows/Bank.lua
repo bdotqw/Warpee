@@ -1133,7 +1133,7 @@ function View:BuildBankSlots()
   end)
   ns.EscClose(w)
 
-  self.slotsTitle = Theme:Title(w, FONT - 1, "accent")
+  self.slotsTitle = Theme:Title(w, FONT - 1, "band")
   ns.LocalText(self.slotsTitle, "Bank slots")
 
   local close = ns.CreateGlyphButton(w, "×")
@@ -1935,7 +1935,12 @@ end
 function View:Activate(mode)
   if self.bankerOpen and not self.snap then
     local bm = self:BlizzMode()
-    if bm and bm ~= mode then
+    -- The panel's type is the game's own pick and is usually the truth: a click on its tab, or the tab
+    -- it selected on open. It is not the truth when the bank it names cannot be viewed where we stand:
+    -- the warband portal opens with the character tab still selected, because the client only learns the
+    -- portal's kind a moment after the window is up, and following that would put back the tab
+    -- OnBankOpened had just ruled out -- with the deposit type that goes with it.
+    if bm and bm ~= mode and self:ModeAvailable(bm) then
       mode = bm
       self.mode = bm
       self:ApplySnap()
@@ -3630,6 +3635,15 @@ function View:Sort()
     local ok, tabs = pcall(C_Bank.FetchNumPurchasedBankTabs, bt)
     tabs = ok and tonumber(tabs) or nil
     if tabs and tabs <= 0 then return end
+  end
+  -- The held places go with the sort, the same way they go in the bags: a hole holds the spot a piece left
+  -- so the view does not reflow under the cursor, and a sort is the player asking it to reflow. The plan
+  -- cache is dropped with them, so the pass that follows files the bank again instead of replaying holes
+  -- over slots the sort has already filled.
+  local st = self.cur
+  if st and (st.catMemory or st.planCache) then
+    self:HideCatHoles(st, 0)
+    st.catMemory, st.planCache = nil, nil
   end
   if PlaySound and SOUNDKIT and SOUNDKIT.UI_BAG_SORTING_01 then
     PlaySound(SOUNDKIT.UI_BAG_SORTING_01)

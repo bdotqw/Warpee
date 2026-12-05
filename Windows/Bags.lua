@@ -555,20 +555,14 @@ function Bags:AnchorSearchRow(row2)
   end
 end
 
--- The signature in the bottom-left corner is a self-credit, not a window title. The plain grid keeps it in
--- the accent, where it is the only thing on that page wearing one; the grouped view steps it into the steel
--- the group band wears, so it reads as structure and leaves the accent to the hover and the active state.
--- A paint rather than a colour key, because the view it follows can move under it: the tracked copy in Build
--- re-asks the view on a theme pass instead of painting the accent the title was born with.
+-- The signature in the bottom-left corner is a self-credit, not a window title. It takes the steel the group
+-- band wears in every view, so it reads as structure and leaves the accent to the hover, the active state and
+-- the action words. A paint rather than a colour key, because the face is replaced on a restyle: the tracked
+-- copy in Build re-asks here instead of painting the accent the title was born with.
 function Bags:PaintTitle(fs)
   fs = fs or self.title
   if not fs then return end
-  local cat = self:CatMode()
-  if cat then
-    fs:SetTextColor(ns.HeadingInk("band"))
-  else
-    fs:SetTextColor(Theme:C("accent"))
-  end
+  fs:SetTextColor(ns.HeadingInk("band"))
 end
 
 function Bags:AnchorHeader()
@@ -594,7 +588,7 @@ function Bags:AnchorHeader()
   if self.title then
     self.title:ClearAllPoints()
     ns.SnapPoint(self.title, "BOTTOMLEFT", self.frame, "BOTTOMLEFT", PAD, 6 + Theme:ContentPad("bottom"))
-    -- The view can flip under the title without a theme pass, so the same paint runs with the layout.
+    -- Cheap at every pass, and it keeps the signature steel without waiting for a theme change.
     self:PaintTitle()
   end
   if self.money then
@@ -752,11 +746,11 @@ function Bags:Build()
   self.content.wpePixelSkip = true
   ns.CreateMoveBar(f, "pos")
 
-  local title = Theme:Title(f, FONT, "accent")
+  local title = Theme:Title(f, FONT, "band")
   ns.SnapPoint(title, "BOTTOMLEFT", f, "BOTTOMLEFT", PAD, 6 + Theme:ContentPad("bottom"))
   title:SetText(ns.TITLE)
-  -- Replaces the title's own accent track: from here the paint reads the view, so a saved grouped window
-  -- opens steel instead of correcting itself on the first layout.
+  -- Replaces the title's own colour track: from here every pass paints the signature steel, on a theme
+  -- change and at build, so the first layout has nothing to correct.
   Theme:Track(title, function(fs) Bags:PaintTitle(fs) end)
   self.title = title
   self:PaintTitle()
@@ -1171,7 +1165,7 @@ function Bags:BuildBagWindow()
   end)
   ns.EscClose(w)
 
-  local title = Theme:Title(w, FONT - 1, "accent")
+  local title = Theme:Title(w, FONT - 1, "band")
   ns.SnapPoint(title, "TOPLEFT", w, "TOPLEFT", BPAD, -8)
   -- The window shows the bag slots, and it says so: the game's own name for them (BAGSLOTTEXT) in
   -- every language the addon draws, so the panel is not one more thing called "Bags".
@@ -5813,6 +5807,16 @@ end
 
 function Bags:SortBags()
   self.sorting = true
+  -- The held places and the plan that replays them go with the sort: a hole stands for where a piece used
+  -- to be, and once the player has asked for the order to change that place means nothing. Left standing,
+  -- the crosshair sat over a slot the sort had already refilled and came back on every pass, because the
+  -- anti-jump memory is what reproduces it. The same drop the window makes when it leaves the grouped view.
+  if self.catMemory or self.catHold or self.catHoleLive or self.tHoleLive then
+    self:HideCatHoles(0)
+    self:HideTouchHoles()
+    self.catMemory, self.catHold, self.catPlanSig = nil, nil, nil
+    self.catHoleLive, self.tHoleLive = nil, nil
+  end
   -- A sort counts as touching every piece: it clears the new-item flags (so the glow drops, as a manual
   -- move would) and the parked set, so the pump leaves the sorted grid alone. sorting stays true through
   -- the move cascade, so ArrangeNew is held off until SortSettle clears it on the settled order.
@@ -5836,11 +5840,17 @@ function Bags:SortSettle()
     local R = ns.Recent
     if R and R.Settle and R.args and self.frame and self.frame:IsShown() then
       R:Settle()
+      -- The pocket draws the same list out of its own pool and keeps its places the same way, so a sort is the
+      -- same moment for it: the row tidies in one shift as part of the gesture, not once per bag update the
+      -- sort fires. Refresh asks the pocket for its own pass, which is where the settled cells are placed.
+      if R.SettlePocket then R:SettlePocket() end
       R:Refresh()
     end
     -- The sort moved cells, so the whole grid is re-placed rather than repainted in place; the parked set
     -- was dropped in SortBags so the pump finds nothing to move against the freshly sorted order.
-    if self.newOnTop and self.frame and self.frame:IsShown() then
+    -- A grouped view has to be filed again, not repainted in place: the sections were planned off the slots
+    -- the sort has just moved, and a repaint would draw the old plan over the new order.
+    if self.frame and self.frame:IsShown() and (self.newOnTop or self:CatMode()) then
       self.dirty = {}
       self:Layout(true)
       return

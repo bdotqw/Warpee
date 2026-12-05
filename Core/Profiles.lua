@@ -562,7 +562,7 @@ function P:BuildPanel()
   ns.EscClose(f)
   self.panel = f
 
-  local title = Theme:Title(f, 15, "accent")
+  local title = Theme:Title(f, 15, "band")
   ns.LocalText(title, "Profiles")
   title:SetPoint("TOPLEFT", PAD, -10)
   f.title = title

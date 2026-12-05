@@ -352,6 +352,10 @@ local function viewFeed(view, n, refill)
   return out
 end
 
+-- How long a piece that left the bags is still covered by the carry hold, so the pass that can decide its
+-- place is asked for when the hold runs out (see prune and detect).
+local carryWait, carryGen
+
 local function prune(counts)
   -- Nothing is counted or dropped while the cursor carries an item. A picked-up item is in
   -- no bag at all until it lands, so every key reads as gone for the pass.
@@ -372,11 +376,25 @@ local function prune(counts)
     -- lands, and holing it here loses the cell for good, since the landing pass books nothing for an id in
     -- flight and so has nothing to seat it again with.
     local held = type(key) == "string" and guidItem[key] or key
-    if key and (not here or poor[key]) and not fromCursor(held) then hole(i, key) end
+    if key and (not here or poor[key]) then
+      if fromCursor(held) then
+        -- Off the cursor and gone from every bag, yet the hold that covers a piece still landing in another
+        -- bag has not run out. The place is kept, and the pass that can decide is asked for when the hold
+        -- ends. Without that pass a piece dragged out of the bags and dropped on the ground kept its place for
+        -- the rest of the session: the drop's own events brought one pass (and this guard refused it), and
+        -- nothing came after to ask again. Its cell was then painted nowhere -- the piece is in no bag -- so
+        -- the row showed a hole no settle could close, and only a sort, whose events bring that late pass,
+        -- cleared it.
+        local wait = (carriedAt + CARRY_HOLD) - GetTime()
+        if wait > 0 and (not carryWait or wait < carryWait) then carryWait = wait end
+      else
+        hole(i, key)
+      end
+    end
   end
   -- Nothing left to ask for: a cell that missed is gone on this pass, so there is no counter to push
   -- over and no extra look to schedule.
-  return false
+  return carryWait
 end
 
 local shed, shedAt, body = {}, {}, {}
@@ -586,7 +604,22 @@ local function detect(only)
   -- ever the bag events that happen to arrive. The event that takes an item out of the bags
   -- is usually the last one for a while, so the third pass never comes on its own, and the
   -- cell outlives the item it was showing. The count is asked for another look instead.
-  if not only and prune(counts) then soon() end
+  if not only then
+    local wait = prune(counts)
+    carryWait = nil
+    if wait then
+      -- The one pass that decides a piece which left the bags under the carry hold: it is scheduled for the
+      -- moment the hold ends, so the place it left is holed and the row closes. One at a time, and a shorter
+      -- wait replaces a longer one, so a burst of drags cannot pile passes up.
+      local gen = (carryGen or 0) + 1
+      carryGen = gen
+      C_Timer.After(wait + 0.05, function()
+        if carryGen ~= gen then return end
+        detect()
+        Rec:Refresh()
+      end)
+    end
+  end
   -- The three-pass decay is bookkeeping for the whole inventory, so only the full sweep runs it: in a one-bag
   -- pass every other bag's ids and guids would read as missing, and three of those passes would forget
   -- baselines that never went anywhere. BAG_UPDATE_DELAYED follows every burst with a full pass anyway.
@@ -704,6 +737,11 @@ end
 
 function Rec:Feed(n)
   if not self:PocketOn() then return {} end
+  -- The pocket's row keeps the places of the pieces that left while its window stands, exactly as the bags'
+  -- row does: an item used or dropped leaves its cell empty and the pieces after it keep their places, so the
+  -- list does not shuffle under the cursor of a player clearing a row. It closes up in the same two moments --
+  -- the open (see Pocket:Open) and a sort (see Bags:SortSettle) -- never on a paint. A new arrival takes one
+  -- of the empty places, which is what refill here is for.
   return viewFeed(pocketView, n, true)
 end
 
@@ -744,11 +782,39 @@ end
 function Rec:Settle()
   local out, n = bagView.cells, bagCapacity()
   if not (out and n) then return end
+  -- The view keeps the cell of an item the list has already let go until a feed reads the history: settling
+  -- first closed the places that were already empty and left the one that mattered standing, which is why the
+  -- first Sort after a drop looked like it had done nothing and the second one closed the row.
+  if self:BagsOn() then viewFeed(bagView, n, false) end
   local kept = {}
   for i = 1, n do
     if out[i] then kept[#kept + 1] = out[i] end
   end
   for i = 1, n do out[i] = kept[i] end
+end
+
+-- The pocket's own row, closed in the same two moments as the bags': on the way in (Pocket:Open) and on the
+-- settle a sort fires (Bags:SortSettle). Its own pool and its own width, because the two windows keep their own
+-- order. Returns whether anything moved, so the open that settled can ask for the layout a warm open would
+-- otherwise skip -- the settled cells are not painted anywhere until a pass places them.
+function Rec:SettlePocket(n)
+  local P = ns.Pocket
+  local out = pocketView.cells
+  n = n or (P and P.RecentCount and P:RecentCount()) or 0
+  if not (out and n > 0) then return false end
+  -- The feed runs first, and it is not a formality: the view keeps a cell the list has already let go until
+  -- a feed reads the history and drops it. Compacting the view as it stands closed the gaps that were already
+  -- there and left standing the one that mattered, which is the hole an open on a used-up row showed.
+  if self:PocketOn() then viewFeed(pocketView, n, true) end
+  local kept, moved = {}, false
+  for i = 1, n do
+    if out[i] then kept[#kept + 1] = out[i] end
+  end
+  for i = 1, n do
+    if out[i] ~= kept[i] then moved = true end
+    out[i] = kept[i]
+  end
+  return moved
 end
 
 function Rec:Apply(bags, x, top, size, gap)
@@ -764,11 +830,18 @@ function Rec:Apply(bags, x, top, size, gap)
   -- nobody is looking at these cells. Both orders are covered -- a layout that runs before Show is caught by
   -- `hidden`, one that runs after it by `fresh` -- and a paint while the row is up never settles, so the row
   -- the player is working in does not shuffle under the cursor.
-  if self.fresh or not (frame.IsShown and frame:IsShown()) then
+  local shown = (frame.IsShown and frame:IsShown()) and true or false
+  if self.fresh or not shown or not self.paintedShown then
     self.fresh = nil
     self:Settle()
     feed = viewFeed(bagView, n, false)
   end
+  -- Whether this paint is the opening one or one the player is working in, read from the paint itself and not
+  -- from the window's show hook: the client is free to show the window before it lays it out, and then the
+  -- layout of the open happens with the frame already shown -- the hook has fired and `fresh` was cleared by
+  -- the first paint, so the row of the open was painted with the gaps of the last session. The first paint
+  -- after a paint that happened while the window was shut is the open's own pass whatever the order was.
+  self.paintedShown = shown
   if not self:BagsOn() then
     self:Hide()
     return 0
@@ -829,10 +902,10 @@ function Rec:Apply(bags, x, top, size, gap)
     self.label = fs
   end
   self.label:SetFont(bags.fontPath or ns.Fonts:Current(), ns.HeadSize(d.font - 4), ns.OutlineFlags())
-  -- The ink the captions below are painted with, never the raw theme colour: HeadingInk lifts a hue that
-  -- would read as an item number under it, and a head painted some other way would be the one colour on the
-  -- page that belongs to neither level.
-  self.label:SetTextColor(ns.HeadingInk("ink"))
+  -- The palette's sand, the ink the section captions below are painted with: a list head and a category name
+  -- the same level of the page, so they take one colour and one only. The accent is left to what the player
+  -- can act on, and the window title keeps the steel of the group heads.
+  self.label:SetTextColor(Theme:C("ink"))
   self.label:ClearAllPoints()
   ns.SnapPoint(self.label, "TOPLEFT", frame, "TOPLEFT", x, -top)
   self.label:Show()

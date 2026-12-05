@@ -769,7 +769,7 @@ function Cheap:Build()
   -- Placed in Paint, not here: the header rides the theme's own band and insets, and those are read on every
   -- pass, so a restyle moves the title, the cross and the viewport together instead of leaving them on the
   -- padding of the theme the window was built under.
-  local title = Theme:Title(f, FONT, "accent")
+  local title = Theme:Title(f, FONT, "band")
   ns.LocalText(title, "Cheap")
   self.title = title
 

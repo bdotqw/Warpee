@@ -706,7 +706,7 @@ function Options:Build()
   end)
   self.frame = f
 
-  local title = Theme:Title(f, BASE_FONT + 2, "accent")
+  local title = Theme:Title(f, BASE_FONT + 2, "band")
   title:SetPoint("TOPLEFT", PAD, -10)
   title:SetText(ns.TITLE)
   track(title, 2)

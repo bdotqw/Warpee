@@ -747,7 +747,7 @@ function Pick:Build()
   local pad = PAD + Theme:ContentPad("side")
   local top = Theme:TopInset() + Theme:ContentPad("top")
   local btnTop = -(PAD - 5 + top) + headerUp()
-  local title = Theme:Title(w, FONT, "accent")
+  local title = Theme:Title(w, FONT, "band")
   ns.SnapPoint(title, "LEFT", w, "TOPLEFT", pad, btnTop - BTN / 2)
   ns.LocalText(title, "Currencies")
   self.title = title
