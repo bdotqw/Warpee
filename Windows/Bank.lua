@@ -1001,8 +1001,11 @@ function View:FlowHeader()
     local anchorL = self.reagWant and prev and prev:GetLeft()
     local w = 16 + 4 + math.ceil(self.reagLabel:GetStringWidth())
     if anchorL and (anchorL - 8 - w) >= bound then
+      -- Hung off the top of what stands to its right, not off its middle: the middle of a button is where
+      -- half of a one pixel height change lands, and that is a whole pixel on the box and the label. The
+      -- offset is what centres a 16 pixel box on the row's button, written in whole pixels.
       self.reagBox:ClearAllPoints()
-      ns.SnapPoint(self.reagBox, "RIGHT", prev, "LEFT", -8, 0)
+      ns.SnapPoint(self.reagBox, "TOPRIGHT", prev, "TOPLEFT", -8, -ns.SnapValue(self.reagBox, (HBTN - 16) / 2))
       self.reagLabel:ClearAllPoints()
       ns.SnapPoint(self.reagLabel, "RIGHT", self.reagBox, "LEFT", -4, 0)
       self.reagBox:Show(); self.reagHit:Show(); self.reagLabel:Show()
@@ -3625,7 +3628,16 @@ function View:UpdateMeta()
 end
 
 function View:Sort()
-  local bt = bankTypeFor(self:BlizzMode() or self.mode)
+  -- Which bank the sort is spent on. The panel's type is the game's own pick and is usually the truth, but
+  -- not when the bank it names cannot be viewed where we stand: the warband portal opens with the character
+  -- tab still selected, because the client only learns the portal's kind a moment after the window is up.
+  -- Following that type there sorted nothing at all -- bankLive answered false and the button, which
+  -- UpdateFooter shows off the view's own mode, did its nothing quietly. Activate reads the same pair the
+  -- same way, so the two cannot disagree about which bank is on screen.
+  local mode = self.mode
+  local bm = self:BlizzMode()
+  if bm and bm ~= mode and self:ModeAvailable(bm) then mode = bm end
+  local bt = bankTypeFor(mode)
   if not bankLive(self, bt) then return end
   -- A bank with no tabs bought has nothing to tidy, so the count is read before the sort is spent. Only a
   -- real zero stops it. The count is asked per bank type and the account bank is not what the call was
@@ -3650,7 +3662,7 @@ function View:Sort()
   end
   if C_Container.SortBank then
     C_Container.SortBank(bt)
-  elseif self.mode == "warband" then
+  elseif mode == "warband" then
     if C_Container.SortAccountBankBags then C_Container.SortAccountBankBags() end
   elseif C_Container.SortBankBags then
     C_Container.SortBankBags()
@@ -3701,8 +3713,13 @@ function View:UpdateFooter()
       -- Measured, so it is put on the pixel grid here: the flow below hangs the reagents box off this
       -- button's left edge, and a fractional width left both of them between two pixels, with the window's
       -- snap pass moving them on the frame after every money change.
-      local w = math.ceil(self.depItemsBtn.Text:GetStringWidth()) + 24
-      ns.SnapSize(self.depItemsBtn, math.max(70, w), HBTN)
+      -- Measured in whole physical pixels and sized the way every other button of this row is built. A text
+      -- width rounded up in points and a size forced to an odd pixel count both put the "edge" of this
+      -- button on either side of a whole pixel depending on where the window stands, and the two controls
+      -- that hang off it -- the reagents box and its label -- moved with it. That pass runs on every bank
+      -- update, and taking a piece onto the cursor is one: the header stepped by a pixel each time.
+      local w = ns.SnapValue(self.depItemsBtn, self.depItemsBtn.Text:GetStringWidth() + 24)
+      ns.SnapBox(self.depItemsBtn, math.max(70, w), HBTN)
     end
     -- The reagents box is a warband idea: only the account bank sorts reagents into a reagent tab, so the
     -- character bank offers the deposit button without it, exactly as the default frame gates it.
