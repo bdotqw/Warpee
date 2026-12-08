@@ -632,8 +632,10 @@ function View:Build()
     if not s.wpeMoving then return end
     s.wpeMoving = nil
     s:StopMovingOrSizing()
+    -- The tabs above the frame are part of the footprint the drag has to leave on the screen, and the client's
+    -- own clamp stops at the frame's edge (see FitFootprint).
+    self:FitFootprint()
     ns.Rebase(s, "bankPos")
-    ns.SeamDrop(s)
   end)
   -- Drop an item on the bank body, not only on a slot: it is set down into the open bank tab of the
   -- current mode, and from there the grid takes the next free cell and the grouped view files it by
@@ -1764,6 +1766,42 @@ function View:PickupTabBag(bag)
   C_Container.PickupContainerItem(SOCKET_BAG, socket)
 end
 
+-- The strip of bank tabs hangs off the window's top edge: six points of air, then the tabs and the buy cell.
+-- The window's footprint is therefore the frame plus that strip. Both figures are measured from the frame's own
+-- top-left corner, and both are what the cap and the on-screen clamp leave room for: without them the window stops
+-- at its share of the screen and pushes the tabs off the top edge, or stands at the right edge with its strip
+-- running past it.
+function View:StripMetrics()
+  local n = 0
+  for i, b in ipairs(self.tabBtns or {}) do
+    if b:IsShown() then n = i end
+  end
+  local buy = self.buyBtn and self.buyBtn[self.mode]
+  local hasBuy = (buy and buy:IsShown() and true) or false
+  if n < 2 and not hasBuy then return 0, 0 end
+  local def = Theme.SkinDef and Theme:SkinDef()
+  local x0 = 6 + (def and (tonumber(def.outX or def.out) or 0) or 0)
+  local w = x0 + TAB_SIZE
+  if n > 0 then w = x0 + (n - 1) * (TAB_SIZE + TAB_GAP) + TAB_SIZE end
+  if hasBuy then w = math.max(w, x0 + n * (TAB_SIZE + TAB_GAP) + TAB_SIZE) end
+  return 6 + TAB_SIZE, w
+end
+
+-- The strip is part of the window's footprint (see StripMetrics), and the client's own clamp only knows the
+-- frame: a window dragged to the top edge stood with its tabs above the screen, and one dragged to the right
+-- edge with the end of the strip past it. The client clamps the frame while it is being dragged and cannot be
+-- told about a child, so the whole footprint is put back inside once the drag lets go, and the spot it then
+-- stands on is the one written down.
+function View:FitFootprint()
+  local f = self.frame
+  if not f then return false end
+  local stripH, stripW = self:StripMetrics()
+  -- Only the part of the strip that reaches past the frame's own right edge takes room from that edge: a window
+  -- wider than its strip is already the wider of the two.
+  local over = math.max(0, stripW - (f:GetWidth() or 0))
+  return ns.FitOnScreen(f, "bankPos", stripH, over)
+end
+
 function View:RefreshStrip()
   local f = self.frame
   if not f then return end
@@ -1961,6 +1999,9 @@ function View:Activate(mode)
   self.depositType = self.bankerOpen and bankTypeFor(mode) or nil
   ns.RefreshBagDim()
   st.content:Show()
+  -- A tab or a mode change puts a different lot of slots up, and a scroll left over from the last one would
+  -- open the new picture halfway down it: the pass that follows starts from the top.
+  if ns.ScrollTo then ns.ScrollTo(self.frame, 0) end
   self:Layout()
   self:PinBlizzTabs()
 end
@@ -2068,74 +2109,12 @@ function View:HideSlots()
   end
 end
 
--- The heavy cell of a live slot is cast from ContainerFrameItemButtonTemplate, and one cannot be created
--- while the player is in combat: that is a taint rule, not a taste (see the taint page). The bank had no
--- warm of its own -- the bags, the favourites, the recent and the pocket each have one -- so the first time
--- a bank or a warband was opened in combat its pools were empty, Acquire answered nil to every entry, and
--- the window came up bare until the fight ended; onRegen returns its cells only then. Every cell warmed
--- here is one a normal open would build anyway, the same frames and no others, so a warm window has the
--- footprint of a first open; only the timing changes. They are built out of combat, in slices, and a few
--- seconds after login rather than in front of the player, so a bank opened mid-fight draws at once
--- instead of waiting for peace.
-local WARM_SLICE = 0.008
-function View:Warm()
-  if self.warmed then return end
-  -- A pass through the pools cannot run in combat, so a warm asked for then arms one listener and waits.
-  if InCombatLockdown() then
-    if not self.warmArmed then
-      self.warmArmed = true
-      local f = CreateFrame("Frame")
-      f:RegisterEvent("PLAYER_REGEN_ENABLED")
-      f:SetScript("OnEvent", function()
-        f:UnregisterAllEvents()
-        self.warmArmed = nil
-        self:Warm()
-      end)
-    end
-    return
-  end
-  -- The cells have to hang under a state's content frame, which exists only once the window is built, so
-  -- the warm builds the window too: the chrome a first open builds anyway, a few seconds after login rather
-  -- than in the middle of it.
-  self:Build()
-  if not self.frame then return end
-  local step
-  step = function()
-    if InCombatLockdown() then self.warmArmed = nil; return self:Warm() end
-    local t0 = GetTime()
-    for _, mode in ipairs({ "bank", "warband" }) do
-      local st = self:State(mode)
-      local n = 0
-      for _, bag in ipairs(self:ModeBags(mode)) do
-        n = n + (C_Container.GetContainerNumSlots(bag) or 0)
-      end
-      -- Both kinds, up to the whole mode: a full mode is all heavy cells, an empty one all bare, and which
-      -- a slot will be is not known until the pass runs, so both pools are filled to the whole count. The
-      -- bare cells are four lines and a fill; the heavy ones are the cost, and they are the cells a
-      -- withdrawal needs on screen to be clicked at all. A mode with no slots (an unowned warband bank)
-      -- reads n = 0 and is skipped.
-      local pool, bare = st.pool, st.bpool
-      for i = #pool + 1, n do
-        local b = ns.CreateItemButton(st.content, 0, 1)
-        b.holder:Hide()
-        pool[i] = b
-        if GetTime() - t0 >= WARM_SLICE then
-          return C_Timer.After(0, step)
-        end
-      end
-      for i = #bare + 1, n do
-        local b = ns.CreateBareCell(st.content)
-        b.holder:Hide()
-        bare[i] = b
-        if GetTime() - t0 >= WARM_SLICE then
-          return C_Timer.After(0, step)
-        end
-      end
-    end
-    self.warmed = true
-  end
-  step()
-end
+-- There is no warm here, and there should not be. A cell is built the first time a pass needs it, out of
+-- combat: the heavy one comes from ContainerFrameItemButtonTemplate and cannot be created in combat (the
+-- taint rule above), so Acquire refuses it there and the window draws what it already has. Pre-building the
+-- pools at login was tried and taken out again: the client charges the allocation and layout of every new
+-- frame to the add-on, and two hundred cells at once measured ~120 ms in a single frame after the world
+-- loaded -- with nothing open and nothing asked for.
 
 function View:PaintKey(size)
   -- The view is part of a cell's paint recipe, so it is part of this key and not only a flag the pass
@@ -3106,8 +3085,12 @@ function View:EmptyTile(st, i)
   if not t then
     t = CreateFrame("Frame", nil, st.content, "BackdropTemplate")
     ns.PixelBackdrop(t)
-    ns.SetBg(t, Theme:C("slot"))
-    ns.SetEdge(t, Theme:C("stroke"))
+    local function paint(tile)
+      ns.SetBg(tile, Theme:C("slot"))
+      ns.SetEdge(tile, Theme:C("stroke"))
+    end
+    paint(t)
+    Theme:Track(t, paint)
     local fs = Theme:Label(t, 12, "dim")
     fs:SetPoint("CENTER")
     fs:SetJustifyH("CENTER")
@@ -3515,7 +3498,7 @@ function View:LayoutMode(st, light)
       self.lockHint:ClearAllPoints()
       if lock then
         self.lockHint:SetText(lock)
-        ns.SnapPoint(self.lockHint, "CENTER", st.content, "CENTER", 0, 0)
+        ns.SnapPoint(self.lockHint, "CENTER", (self.frame and self.frame.wpeScroll) or st.content, "CENTER", 0, 0)
       end
       self.lockHint:SetShown(lock and true or false)
     end
@@ -3572,8 +3555,10 @@ function View:Layout(light)
   end
   self:Fonts()
   self:AnchorHeader()
-  self:LayoutMode(self.cur)
+  -- The strip is built before the size pass, not after it: it is part of the window's footprint (see
+  -- StripMetrics), and a pass that measured last time's strip put the tabs of a freshly bought tab off the top.
   self:RefreshStrip()
+  self:LayoutMode(self.cur)
   -- A cell that takes the early return keeps whatever cooldown it last drew, and a bank
   -- that reopens on the same size and the same tab repaints nothing. The rows outside the
   -- bank each re-arm themselves on show for the same reason.
@@ -3581,26 +3566,32 @@ function View:Layout(light)
 end
 
 function View:Resize(st)
-  local seam = ns.SeamWatch(self.frame)
   local gw = gridWidth(st.iconSize, self:Cols(st.mode), st.pxGap or Bags.gap or 4)
-  st.content:ClearAllPoints()
-  ns.SnapPoint(st.content, "TOPLEFT", self.frame, "TOPLEFT", PAD, -(self:HeaderH() + 4))
-  ns.SnapSize(st.content, gw, st.contentH)
+  -- The window stops at its share of the screen and the plan scrolls inside it: the header, the tabs and the
+  -- footer stay where they are, and the bar shows up only when a row is left over. The strip of bank tabs
+  -- above the frame is part of the window: its height comes off both the cap and the visible height, and its
+  -- width off the room the clamp leaves at the right edge.
+  local top, foot = self:HeaderH() + 4, self:FooterH()
+  local stripH = self:StripMetrics()
+  local h = ns.CapHeight(self.frame, stripH + top + st.contentH + foot)
+  local viewH = math.min(st.contentH, math.max(1, h - stripH - top - foot))
+  st.viewH = viewH
+  ns.ScrollLayout(self.frame, st.content, PAD, -top, gw, viewH, st.contentH,
+    (st.iconSize or 32) + (st.pxGap or 4))
   -- SnapSize the frame, not SetSize: the window is anchored by a bottom corner and Rebase squares that
   -- corner to the pixel grid, so a whole-pixel height lands the top edge on the grid too. content
   -- anchors TOPLEFT to that top, so once the top is grid-aligned every caption and hairline SnapPointed
   -- relative to content comes out crisp. A raw fractional height left the top (and so all of cat view)
   -- half a pixel off; warband's height happened to sum near a pixel, bank's did not, which is why only
   -- the bank read fuzzy.
-  ns.SnapSize(self.frame, PAD * 2 + gw, self:HeaderH() + 4 + st.contentH + self:FooterH())
+  ns.SnapSize(self.frame, PAD * 2 + gw, top + viewH + foot)
   -- The plate runs the whole window (Theme:FitPlate). Fitted on every layout rather than where the tab
   -- is picked, so a restyle or a tab switch both leave it where the theme says it belongs.
   Theme:FitPlate(self.gridBg, self.frame)
+  self:FitFootprint()
   ns.Rebase(self.frame, "bankPos")
-  ns.SeamHeal(seam)
-  -- The tabs of the bank are windows of different heights, and a docked pocket is measured against the one
-  -- standing now: the pair is put back together after the resize, not before it.
-  if ns.PocketDockFollow then ns.PocketDockFollow(self.frame) end
+  -- The pocket is not measured against this window on the way through: it belongs to the bags alone, so neither
+  -- its seam nor its dock is repaired when the bank resizes or is dragged (see seamWindow in Core/Widgets.lua).
   ns.SnapWindowSoon(self.frame)
 end
 

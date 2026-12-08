@@ -1655,9 +1655,10 @@ function Pocket:Open()
   -- its real size by now, so the dock can give the pocket its place -- and the seam pass below, which only
   -- knows how to repair a pair that still stands close enough to be one, then has nothing left to do.
   if ns.PocketDockPlace then ns.PocketDockPlace(w) end
-  -- The corner the record carries is the pocket's own; the edge it shared with the bags or the bank is
-  -- not in it. Once the window is at its real size, the pair is measured again, so a session that
-  -- starts with both open finds the pocket on the seam it was left on instead of a few points off it.
+  -- The corner the record carries is the pocket's own; the edge it shared with the bags is not in it. Once
+  -- the window is at its real size, the pair is measured again, so a session that starts with both open
+  -- finds the pocket on the seam it was left on instead of a few points off it. The bags are the only
+  -- window this pair is ever measured against (see seamWindow in Core/Widgets.lua).
   if ns.PocketSeam then ns.PocketSeam() end
 end
 

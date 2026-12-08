@@ -1,6 +1,10 @@
 local addonName, ns = ...
 
 local reqPrefixes
+-- The scan a saved box answers with, declared here because the snapshot reader is written before the scan
+-- helpers below and must reach the very same one the bags use: two readers of one item that disagree is a
+-- piece red in the bags and plain in the box holding the same piece.
+local ringScan
 local function requirementPrefixes()
   if reqPrefixes then return reqPrefixes end
   reqPrefixes = {}
@@ -32,17 +36,46 @@ end
 -- both readers take it from here. An empty read is not kept: it means the client has not described the item
 -- yet, the callers retry it, and caching the nothing would spend that retry on the same nothing.
 local tipDump = {}
+-- A link whose tooltip the client was still building when it was asked. It answers nothing, so it is not kept in
+-- tipDump -- but it is remembered here until the item's data lands, or a paint pass over a cold saved box would
+-- pay C_TooltipInfo again for the same piece on every pass. That read is the expensive part of a login: a record
+-- per cell, and the client's own profiler names one frame of it.
+local tipPending = {}
+-- A tooltip that is still assembling says so, in red: "Retrieving item information". That is a status line, not
+-- the item's requirement, and read as one it ringed whatever the client was still fetching -- plans and gear in
+-- a burst right after a login, the dump kept and the verdict taken before the item had arrived. A dump carrying
+-- it is not the item's tooltip at all: it is not kept and not answered, and the caller asks again, exactly as
+-- with an empty read.
+local function stillRetrieving(data)
+  local want = _G.RETRIEVING_ITEM_INFO
+  if not want or not (data and data.lines) then return false end
+  for _, line in ipairs(data.lines) do
+    if (line.leftText or "") == want or (line.rightText or "") == want then return true end
+  end
+  return false
+end
+
 function ns.TooltipDump(link, bag, slot)
   if not link then return nil end
   local hit = tipDump[link]
   if hit then return hit end
+  if tipPending[link] then return nil end
   local data
   if bag and slot and C_TooltipInfo and C_TooltipInfo.GetBagItem then
     data = C_TooltipInfo.GetBagItem(bag, slot)
   elseif C_TooltipInfo and C_TooltipInfo.GetHyperlink then
     data = C_TooltipInfo.GetHyperlink(link)
   end
-  if data and data.lines then tipDump[link] = data end
+  if data and data.lines then
+    -- "Still building" is the one state worth remembering: it is not the item's tooltip yet, and a paint pass over
+    -- a cold box asks about it once per cell per pass. An empty tooltip is a different thing -- an item whose
+    -- lines really are none -- and it is kept as it comes, since it is the answer.
+    if stillRetrieving(data) then
+      tipPending[link] = true
+      return nil
+    end
+    tipDump[link] = data
+  end
   return data
 end
 
@@ -92,6 +125,11 @@ end
 local clientCanUse
 
 local ARMOUR_RANK = { [1] = 1, [2] = 2, [3] = 3, [4] = 4 } -- cloth, leather, mail, plate
+-- A shield is carried, not worn as an armour type, and the rank table says nothing about it on purpose: the
+-- classes that may carry one moved between eras. So a list written here would be wrong in one of them -- and
+-- the client's own answer is right in all of them. It is believed for a shield the way it is for a weapon, and
+-- without that a hunter's shield had no verdict at all and stayed unringed in every window.
+local SHIELD_SUB = 6 -- Enum.ItemArmorSubclass.Shield
 local CLASS_RANK = { WARRIOR = 4, PALADIN = 4, DEATHKNIGHT = 4, HUNTER = 3, SHAMAN = 3, EVOKER = 3,
                      DRUID = 2, MONK = 2, ROGUE = 2, DEMONHUNTER = 2 }
 local snapCan = {}
@@ -217,7 +255,8 @@ function ns.SnapshotCanUse(link, class, lvl, own)
   -- no can only mean a level, a class or a proficiency. An armour piece with no armour type -- a shirt, a
   -- tabard, a trinket, a ring, a neck -- is not weighed by the engine: its no can be about a cosmetic that is
   -- already known, which is not a reason to ring it.
-  local worn = (classID == Enum.ItemClass.Armor and rank ~= nil) or classID == Enum.ItemClass.Weapon
+  local worn = (classID == Enum.ItemClass.Armor and (rank ~= nil or subID == SHIELD_SUB))
+               or classID == Enum.ItemClass.Weapon
   -- A class missing from the table is a cloth class: the table names the heavier types only, and every
   -- class wears cloth, so the rank is 1 rather than "unknown".
   local viewerRank = class and (CLASS_RANK[class] or 1)
@@ -228,15 +267,28 @@ function ns.SnapshotCanUse(link, class, lvl, own)
   -- What the item's own tooltip says about this character: a profession, a class, a specialization. Those lines
   -- are about whoever reads them, so they hold for another character too -- unlike the engine, which only ever
   -- speaks about the character logged in.
+  local tipRead = false
   local function requirementBlocked()
-    return (ns.RequirementBlocked and ns.RequirementBlocked(link)) and true or false
+    -- The scan the bags use, not a narrower one of its own. A plan or a pattern is read broadly there -- any red
+    -- line that is not a non-block -- and answered narrowly here, so the box said yes to exactly the plans the
+    -- bags ringed: "Requires Midnight Leatherworking (50)" is no wording the narrow table knows (it holds
+    -- "Requires Skill: %s"), and the client's answer on a recipe is never believed because "already known" looks
+    -- the same. A toy keeps the narrow read either way, since ringScan takes that branch for it.
+    local data = ns.TooltipDump and ns.TooltipDump(link)
+    if data and data.lines then tipRead = true end
+    return (data and ringScan(link, data)) and true or false
   end
   local function engineNo()
     -- The engine's no is evidence only for something worn and wielded in the ordinary sense: real armour or a
     -- weapon. On a quest object, a bag, a toy, a treatise, a shirt or a trinket it can answer about a single
     -- use, an "already known" or a cosmetic, which is not what the ring means; those are decided by the item's
     -- own red requirement line below, never by this answer.
-    return own and worn and clientCanUse(link) == false
+    -- And only once the client has described the piece. Asked about a link whose data has not landed yet it
+    -- answers no for things the character plainly wears, and that guess was filed as the verdict: the first
+    -- open of a saved box ringed its whole gear -- cloth and leather, weapons, cloaks -- red, and the very same
+    -- question after a close and a reopen answered yes. So a piece the client has no name for stays
+    -- unanswered, and the ring pass comes back for it once the data has arrived.
+    return own and worn and info ~= nil and clientCanUse(link) == false
   end
   -- A consumable -- food, a potion, an elixir -- is ringed for exactly one reason: the level it requires is above
   -- the character who would use it. Food the character can already eat is never ringed, and none of its red
@@ -268,6 +320,11 @@ function ns.SnapshotCanUse(link, class, lvl, own)
     -- tooltip keeps such a line, and keeps it red), and the rank, the engine's answer and the level below are
     -- what decide a worn piece everywhere else in this add-on.
     v = false
+  elseif not worn and not tipRead then
+    -- Nothing to read yet: the client has not built this item's tooltip, so "nothing blocks" is not an answer.
+    -- Remembered as one, it was the whole reason a plan the character cannot learn stayed unringed in a saved
+    -- box: the first paint took the empty tooltip as a yes, and every paint after it read that yes from the
+    -- cache without ever looking at the tooltip again. Stays nil, and the next paint asks again.
   elseif minLvl and minLvl > 0 and who and who > 0 and who < minLvl then
     -- The required level, weighed whoever is asking: the engine's yes is about class and proficiency, and a
     -- piece the character is too low for is still a no.
@@ -355,6 +412,7 @@ function ns.ClearUnusableCache()
   wipe(loadedAt)
   wipe(snapCan)
   wipe(snapAsked)
+  wipe(tipPending)
   ns.ClearWarboundMeta()
 end
 
@@ -523,7 +581,12 @@ local function nonBlocking()
   notBlocking = {}
   -- Read by name, not by value: a nil in a table constructor ends ipairs at that hole, so one missing
   -- global in one locale would silently drop every name after it.
-  for _, key in ipairs({ "ITEM_SCRAPABLE_NOT", "CANNOT_UNEQUIP_COMBAT", "ITEM_DISENCHANT_NOT_DISENCHANTABLE",
+  -- The CANNOT_UNEQUIP_ family is one meaning in several situations: combat, a keystone run, an arena, a rated
+  -- battleground, Torghast. The client writes it in red on every piece the player could change, and it is never
+  -- about wearing: a keystone ring read it as "cannot use" and painted a whole bag red, profession gear first.
+  for _, key in ipairs({ "ITEM_SCRAPABLE_NOT", "CANNOT_UNEQUIP_COMBAT", "CANNOT_UNEQUIP_MYTHIC_PLUS",
+                         "CANNOT_UNEQUIP_ARENA", "CANNOT_UNEQUIP_RATED_BATTLEGROUND", "CANNOT_UNEQUIP_TORGHAST",
+                         "CANNOT_UNEQUIP_ERR", "ITEM_DISENCHANT_NOT_DISENCHANTABLE",
                          "ITEM_CANT_BE_DISENCHANTED", "ITEM_UNIQUE", "ITEM_UNIQUE_EQUIPPED",
                          "ITEM_ALREADY_KNOWN", "ITEM_CANT_BE_REFUNDED", "ITEM_WONT_BE_TRADABLE" }) do
     local g = _G[key]
@@ -549,6 +612,19 @@ local function nonBlockingPrefixes()
     local g = _G[key]
     if type(g) == "string" then
       local p = (g:match("^(.-)%%") or g):gsub("%s+$", ""):lower()
+      if #p >= 4 then notBlockingPrefix[#notBlockingPrefix + 1] = p end
+    end
+  end
+  -- The enchant already on the piece: "Enchanted: Rune of Sanguination" and "Enchantment Requires Runeforging
+  -- (1)" are the client marking an enchant it thinks the piece's owner cannot use, and they describe the
+  -- piece's past, not the reader -- a runeforged sword the client says this character can carry was rung red
+  -- for them, in the bags and not in a saved box, so the two readers disagreed too. Every global whose name
+  -- says ENCHANT and whose value is a format is read: the constant names are the same in every language and
+  -- the words inside them are the client's own.
+  for k, v in pairs(_G) do
+    if type(k) == "string" and k:find("ENCHANT", 1, true)
+       and type(v) == "string" and v:find("%", 1, true) then
+      local p = (v:match("^(.-)%%") or v):gsub("%s+$", ""):lower()
       if #p >= 4 then notBlockingPrefix[#notBlockingPrefix + 1] = p end
     end
   end
@@ -584,6 +660,58 @@ local function redBlocked(data)
   return false
 end
 
+-- A plan or a pattern is studied, not worn, so its ring answers one question: can this character learn it.
+-- The profession and the skill level it asks for, a class, a reputation, a specialization, a level not yet
+-- reached -- and nothing about the piece the plan makes. That last one is not a detail: a blacksmithing plan
+-- for boots prints the crafted slot in red ("Feet") on a character who has the profession and the skill, and
+-- read as a reason it rang plans that could be learned perfectly well.
+-- The profession line is the client's own wording -- "Requires Midnight Leatherworking (50)", or the older
+-- "Requires Skill: %s" -- so the test is not the rest of the sentence but its first word: the client's word
+-- for "requires", taken off the same globals, which is the same word in every language.
+local reqLead
+local function requirementLead()
+  if reqLead ~= nil then return reqLead end
+  reqLead = ""
+  for _, key in ipairs({ "ITEM_REQ_SKILL", "ITEM_MIN_SKILL", "ITEM_REQ_REPUTATION", "ITEM_MIN_LEVEL" }) do
+    local g = _G[key]
+    if type(g) == "string" then
+      local w = (g:match("^(.-)%%") or g):match("^%s*(%S+)")
+      if w then
+        w = w:gsub("[%p%s]+$", ""):lower()
+        if #w >= 4 then reqLead = w; break end
+      end
+    end
+  end
+  return reqLead
+end
+
+local function recipeBlocked(data)
+  if not (data and data.lines) then return false end
+  local prefixes = requirementPrefixes()
+  local lead = requirementLead()
+  for _, line in ipairs(data.lines) do
+    if line.leftColor == nil and TooltipUtil and TooltipUtil.SurfaceArgs then
+      pcall(TooltipUtil.SurfaceArgs, line)
+    end
+    local lt, rt = line.leftText or "", line.rightText or ""
+    local txt = lt ~= "" and lt or rt
+    if txt ~= "" and not isNonBlocking(txt)
+       and (lineRed(line.leftColor) or lineRed(line.rightColor)) then
+      local low = txt:lower()
+      local hit = lead ~= "" and low:find(lead, 1, true) == 1
+      if not hit then
+        for _, pref in ipairs(prefixes) do
+          if low:find(pref, 1, true) then hit = true; break end
+        end
+      end
+      -- A level line the character has already passed is written red in the raw data too; only an unmet one
+      -- is a reason.
+      if hit and not levelMet(txt) then return true end
+    end
+  end
+  return false
+end
+
 -- The engine's own answer for the character logged in, used only where it can be trusted to mean "cannot
 -- wear": a piece of armour or a weapon. A false there is a requirement this character does not meet -- level,
 -- class or proficiency -- and it is language-independent, so it is the one verdict that does not depend on how
@@ -599,7 +727,8 @@ local function engineCannotWear(link)
   -- line instead. A weapon or a piece of real armour has no such alternative reading: the no there is a class,
   -- proficiency or level this character does not meet.
   local worn = classID == Enum.ItemClass.Weapon
-               or (classID == Enum.ItemClass.Armor and ARMOUR_RANK[subID] ~= nil)
+               or (classID == Enum.ItemClass.Armor
+                   and (ARMOUR_RANK[subID] ~= nil or subID == SHIELD_SUB))
   if not worn then return false end
   return clientCanUse(link) == false
 end
@@ -639,8 +768,11 @@ local function scanRequirements(link, data)
       end
       if lineRed(line.rightColor) and typeMatch(line.rightText, subType) then return true end
       -- The profession line, before any wording: a red type line on a profession slot is the profession the
-      -- slot needs, however the client words it.
-      if byProfession and txt ~= "" and (lineRed(line.leftColor) or lineRed(line.rightColor)) then return true end
+      -- slot needs, however the client words it. A line about this moment is not a profession, though: the
+      -- keystone, arena and Torghast lock read in red on every piece, and taken here they rang profession gear
+      -- all by itself.
+      if byProfession and txt ~= "" and not isNonBlocking(txt)
+         and (lineRed(line.leftColor) or lineRed(line.rightColor)) then return true end
       if lineRed(line.leftColor) then
         if subType and txt == subType then return true end
         local low = txt:lower()
@@ -659,7 +791,11 @@ end
 -- lines are red too and are not a wear requirement. requirementOnly is declared below and reached through this
 -- forward local, since the reader here is defined before it.
 local requirementOnly
-local function ringScan(link, data)
+function ringScan(link, data)
+  -- A plan is learned, not worn: its own rule, and it never asks about the piece the plan makes.
+  if select(6, C_Item.GetItemInfoInstant(link)) == Enum.ItemClass.Recipe then
+    return recipeBlocked(data) and true or false
+  end
   if scanRequirements(link, data) then return true end
   if ns.ScanLink(link) then return redBlocked(data) and true or false end
   return requirementOnly(link, data) and true or false
@@ -725,7 +861,8 @@ requirementOnly = function(link, data)
         if low:find(pref, 1, true) == 1 then return true end
       end
     end
-    if byProfession and txt ~= "" and (lineRed(line.leftColor) or lineRed(line.rightColor)) then return true end
+    if byProfession and txt ~= "" and not isNonBlocking(txt)
+       and (lineRed(line.leftColor) or lineRed(line.rightColor)) then return true end
   end
   return false
 end
@@ -926,9 +1063,10 @@ local function forgetItem(id)
   for key in pairs(retries) do note(key) end
   for key in pairs(snapCan) do note(key) end
   for key in pairs(snapAsked) do note(key) end
+  for key in pairs(tipPending) do note(key) end
   for _, l in ipairs(links) do
     unusableCache[l], warboundCache[l], hopeless[l] = nil, nil, nil
-    retries[l], snapAsked[l], loadedAt[l], tipDump[l] = nil, nil, nil, nil
+    retries[l], snapAsked[l], loadedAt[l], tipDump[l], tipPending[l] = nil, nil, nil, nil, nil
     for key in pairs(snapCan) do
       if key:match("(item:[^|]+)") == l then snapCan[key] = nil end
     end

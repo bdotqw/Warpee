@@ -507,12 +507,10 @@ end
 -- pass still owns the picture -- this only keeps the page from stepping while the cursor is up.
 function Bags:SyncRows()
   if not (self.frame and self.content) then return end
-  self.content:ClearAllPoints()
-  ns.SnapPoint(self.content, "TOPLEFT", self.frame, "TOPLEFT", PAD, -self:TopOffset())
   self:PlaceListLine()
   if self.contentH then self:Resize(self.contentH) end
   if self.gridH then
-    self:CurrencyPlace(self.pxSize or self.iconSize, self.pxGap or self.gap, self.gridH)
+    self:CurrencyPlace(self.pxSize or self.iconSize, self.pxGap or self.gap, self.viewH or self.gridH)
   end
 end
 
@@ -1676,9 +1674,6 @@ function Bags:Layout(capture, light)
     self:PlaceListLine()
   end
 
-  self.content:ClearAllPoints()
-  ns.SnapPoint(self.content, "TOPLEFT", self.frame, "TOPLEFT", PAD, -self:TopOffset())
-
   -- Read once for the pass: every cell is dressed for this one view, so the flag is compared against the
   -- cell's own below rather than asked per cell.
   local cat = self:CatMode()
@@ -2110,7 +2105,7 @@ function Bags:Layout(capture, light)
     -- trailing full pass.
     self.shown, self.used, self.total = i, used, total
     self:Resize(contentH)
-    self:CurrencyPlace(size, gap, gridH, true)
+    self:CurrencyPlace(size, gap, self.viewH or gridH, true)
     return
   end
   -- The clean-up button acts on the live grid slots (sort + stack merge) whatever view is shown. In the
@@ -2138,7 +2133,7 @@ function Bags:Layout(capture, light)
   self:BrowseState()
   self.shown, self.used, self.total = i, used, total
   self:Resize(contentH)
-  self:CurrencyPlace(size, gap, gridH)
+  self:CurrencyPlace(size, gap, self.viewH or gridH)
   if self.bagWindow and self.bagWindow:IsShown() then self:LayoutBagWindow() end
   self:UpdateMeta()
   self:ApplySearch()
@@ -3731,17 +3726,20 @@ function Bags:CurrencyPlace(size, gap, gridH, light)
     if ns.Cur then ns.Cur:Hide() end
     return
   end
+  -- The band sits under the grid, not inside it: anchored to the grid it would ride up with the rows while the
+  -- grid is scrolled, so both the seam and the plate are measured from the viewport the grid scrolls in.
+  local ref = (self.frame and self.frame.wpeScroll) or self.content
   local line = self:CurrencyLine()
   line:ClearAllPoints()
-  ns.SnapPoint(line, "TOPLEFT", self.content, "TOPLEFT", 0, -(gridH + CUR_MID))
-  ns.SnapPoint(line, "TOPRIGHT", self.content, "TOPRIGHT", 0, -(gridH + CUR_MID))
+  ns.SnapPoint(line, "TOPLEFT", ref, "TOPLEFT", 0, -(gridH + CUR_MID))
+  ns.SnapPoint(line, "TOPRIGHT", ref, "TOPRIGHT", 0, -(gridH + CUR_MID))
   line:Show()
   -- The hover plate takes the seam and the whole wrapped row, from the window's left edge to its right:
   -- the bare pixels beside the cells belong to the band, and a second line grows the strip with the row.
   local hover = self:CurrencyHover()
   hover:ClearAllPoints()
-  ns.SnapPoint(hover, "TOPLEFT", self.content, "TOPLEFT", -PAD, -gridH)
-  ns.SnapPoint(hover, "TOPRIGHT", self.content, "TOPRIGHT", PAD, -gridH)
+  ns.SnapPoint(hover, "TOPLEFT", ref, "TOPLEFT", -PAD, -gridH)
+  ns.SnapPoint(hover, "TOPRIGHT", ref, "TOPRIGHT", PAD, -gridH)
   hover:SetHeight(CUR_SEAM + (self.curH or 0))
   hover:Show()
   ns.Cur.hover = hover
@@ -3752,13 +3750,28 @@ function Bags:Resize(contentH)
   self.contentH = contentH
   local seam = ns.SeamWatch(self.frame)
   local gw = gridWidth(self.pxSize or self.iconSize, self.cols, self.pxGap or self.gap)
-  ns.SnapSize(self.content, gw, contentH)
-  ns.SnapSize(self.frame, PAD * 2 + gw, self:TopOffset() + contentH + FOOTER)
+  -- The window stops at its share of the screen and the grid scrolls inside it. The currency row and the footer
+  -- stay put: they are chrome, and scrolling the coin display off the bottom of a tall window would take it away
+  -- exactly when the bank is full enough to need it.
+  -- The band is the seam plus the row it holds: CurrencyMeasure hands the layout those two together, and keeps
+  -- only the row itself in self.curH (the hover plate is what adds the seam back). Taking self.curH for the band
+  -- left sixteen points of the grid inside the footer and put the currencies a seam below their line, which is
+  -- the row that was seen sitting on the character's name and the gold.
+  local band = (self.curH or 0) > 0 and (CUR_SEAM + self.curH) or 0
+  local gridH = math.max(1, contentH - band)
+  local top, foot = self:TopOffset(), FOOTER
+  local h = ns.CapHeight(self.frame, top + gridH + band + foot)
+  local viewH = math.min(gridH, math.max(1, h - top - band - foot))
+  self.viewH = viewH
+  ns.ScrollLayout(self.frame, self.content, PAD, -top, gw, viewH, gridH,
+    (self.pxSize or self.iconSize or 32) + (self.pxGap or self.gap or 4))
+  ns.SnapSize(self.frame, PAD * 2 + gw, top + viewH + band + foot)
   -- The plate is the extra surface the items stand on, over the window's own background, and it runs
   -- the whole window: header, grid and footer are covered alike, and only a skin's own header band is
   -- left alone (Theme:FitPlate). A plate that stopped at the grid would leave the window's background
   -- showing around it as a second tone.
   Theme:FitPlate(self.gridBg, self.frame)
+  ns.FitOnScreen(self.frame, "pos")
   ns.Rebase(self.frame, "pos")
   ns.SeamHeal(seam)
   -- Another bag, or another icon size, moves the edge a docked pocket is measured against: the pair is put

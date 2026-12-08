@@ -221,7 +221,11 @@ end
 function ns.NudgeWindow(frame, dbKey, dx, dy)
   local l, b = frame:GetLeft(), frame:GetBottom()
   if not (l and b) then return end
-  ns.MoveWindowTo(frame, dbKey, math.floor(l + 0.5) + dx, math.floor(b + 0.5) + dy)
+  -- From the rectangle the window really has, not from the whole number its field shows. Where a pixel is wider
+  -- than a point (0.64 ui scale: 1.11 points), the rounded number plus one can fall back onto the pixel the
+  -- window is already standing on, and then every press of the arrow does nothing at all -- the window was stuck
+  -- at what its field read, in one direction only, for good.
+  ns.MoveWindowTo(frame, dbKey, l + dx, b + dy)
 end
 
 local moveBars = {}
@@ -451,9 +455,16 @@ function ns.PlaceRect(frame, dbKey, angle, l, b, fallback)
   local w, h = frame:GetWidth() or 0, frame:GetHeight() or 0
   angle = ns.CornerOk(angle) or (rec and ns.CornerOk(rec.p)) or ns.CornerOk(fallback)
   if not angle then angle = (l + w * 0.5) > sw * 0.5 and "BOTTOMRIGHT" or "BOTTOMLEFT" end
+  -- The rectangle is put on the pixel grid once, here, and the anchor is then set from the numbers that describe
+  -- that rectangle. Snapping the *offset* instead measures the grid from the corner the window hangs on, and the
+  -- screen's far edge is not a whole number of pixels at every ui scale -- at 0.64 on a 1080 tall screen the
+  -- height is 1518.75 of them -- so a window hanging from the top sat on a grid a fraction of a pixel away from
+  -- one hanging from the bottom. The same y was then two different places: the bank landed on 124 and the bags
+  -- on 126, and every nudge of one point from the rounded number fell back onto the pixel it started from.
+  l, b = ns.SnapValue(frame, l), ns.SnapValue(frame, b)
   local x, y = cornerOffsets(angle, l, b, w, h, sw, sh)
   frame:ClearAllPoints()
-  ns.SnapPoint(frame, angle, UIParent, angle, x, y)
+  frame:SetPoint(angle, UIParent, angle, x, y)
   ns.AlignToScreen(frame)
   local _, _, _, rx, ry = frame:GetPoint()
   -- Layout also calls this after a resize, and the window is still standing where the
@@ -482,8 +493,11 @@ function ns.RectRecord(frame, dbKey, l, b)
   if sw <= 0 or sh <= 0 then return nil end
   local rec = WarpeeDB and WarpeeDB[dbKey]
   local angle = ns.CornerOk(rec and rec.p) or "BOTTOMLEFT"
+  -- The rectangle is put on the grid the way PlaceRect puts it (there, and not by snapping the offset), so a
+  -- profile is written from the same numbers the window is placed with and reads back onto the pixel it left.
+  l, b = ns.SnapValue(frame, l), ns.SnapValue(frame, b)
   local x, y = cornerOffsets(angle, l, b, frame:GetWidth() or 0, frame:GetHeight() or 0, sw, sh)
-  return { p = angle, rp = angle, x = ns.SnapValue(frame, x), y = ns.SnapValue(frame, y) }
+  return { p = angle, rp = angle, x = x, y = y }
 end
 
 function ns.Rebase(frame, dbKey, fallback)
@@ -492,6 +506,213 @@ function ns.Rebase(frame, dbKey, fallback)
   if not (l and b) then return end
   ns.PlaceRect(frame, dbKey, nil, ns.SnapValue(frame, l), ns.SnapValue(frame, b), fallback)
   if ns.Profiles and ns.Profiles.SyncActive then ns.Profiles:SyncActive() end
+end
+
+-- ── A window with more in it than the screen can hold ────────────────────────────────────────────────
+-- A full vault opened up in categories is taller than any monitor: the window grew to its content and took
+-- its own header -- the drag bar, the tabs, the search box -- off the top edge with it, where nothing can be
+-- reached. So a window stops at a share of the screen and what does not fit scrolls inside it. A share and
+-- not the whole screen, because a window pressed against both edges has no room left for the window behind
+-- it and nowhere left to be grabbed.
+--
+-- The share is the one number to turn. Nothing here touches the cells: they are as large as the profile says,
+-- and a window that fits shows no bar at all -- exactly the picture it showed before.
+local SCROLL_SHARE = 0.78
+local SCROLL_MARGIN = 10
+local BAR_W = 4
+
+-- The screen in the frame's own units: every size in these windows is the frame's, and UIParent's rectangle
+-- is the screen only at the scale the frame carries.
+function ns.ScreenUnits(frame)
+  local su = (UIParent and UIParent.GetEffectiveScale and UIParent:GetEffectiveScale()) or 1
+  local sf = (frame and frame.GetEffectiveScale and frame:GetEffectiveScale()) or su
+  if not su or su <= 0 then su = 1 end
+  if not sf or sf <= 0 then sf = su end
+  local k = su / sf
+  local sw = (UIParent and UIParent.GetWidth and UIParent:GetWidth()) or 0
+  local sh = (UIParent and UIParent.GetHeight and UIParent:GetHeight()) or 0
+  return sw * k, sh * k, k
+end
+
+-- The height a window may take: its share of the screen, and never more than the screen leaves with a margin
+-- on both sides. A window that wants less keeps what it wants.
+function ns.CapHeight(frame, h)
+  local _, sh = ns.ScreenUnits(frame)
+  if not sh or sh <= 0 then return h end
+  return math.min(h, math.min(sh * SCROLL_SHARE, sh - SCROLL_MARGIN * 2))
+end
+
+local function scrollBarThumb(host, y)
+  local bar = host.bar
+  if not (bar and bar.thumb) then return end
+  local viewH, contentH, max = host.viewH or 0, host.contentH or 0, host.max or 0
+  if viewH <= 0 or max <= 0 then return end
+  local th = math.floor(viewH * viewH / math.max(viewH, contentH) + 0.5)
+  if th < 20 then th = 20 end
+  if th > viewH then th = viewH end
+  local span = math.max(0, viewH - th)
+  local t = math.max(0, math.min(1, (y or 0) / max))
+  bar.thumb:SetHeight(th)
+  bar.thumb:ClearAllPoints()
+  ns.SnapPoint(bar.thumb, "TOP", bar, "TOP", 0, -math.floor(span * t + 0.5))
+end
+
+function ns.ScrollTo(frame, y, snap)
+  local host = frame and frame.wpeScroll
+  if not (host and host.SetVerticalScroll) then return end
+  local step = host.step or 0
+  y = tonumber(y) or 0
+  if snap and step > 0 then y = math.floor(y / step + 0.5) * step end
+  y = math.max(0, math.min(y, host.max or 0))
+  -- The offset is put on the pixel grid, which is what the settings' own lists have always done (see
+  -- ScrollPixels). Every cell is placed at a whole-pixel offset from the content, so an offset between two
+  -- pixels smears the borders of all of them -- a square 1 point on one side and 2 on the other, or 1 and 0 --
+  -- and the end of the list is where it showed worst: the clamp lands on a fractional maximum. A wheel tick
+  -- already lands on a whole row, so this is a no-op for it; a drag of the bar is what it fixes.
+  y = ns.PixelFloor(frame, y)
+  -- The offset is kept here rather than read back: this client drops what a scroll frame is holding when its
+  -- points move, and they move on every layout -- a deposit would otherwise put the grid back at its top.
+  host.y = y
+  host:SetVerticalScroll(y)
+  scrollBarThumb(host, y)
+end
+
+-- A wheel tick moves three rows and lands on a row edge: half an icon hanging at the top of the viewport reads
+-- as a mistake rather than as a position.
+function ns.ScrollBy(frame, d)
+  local host = frame and frame.wpeScroll
+  if not host then return end
+  ns.ScrollTo(frame, (host.y or 0) + (d or 0) * (host.step or 20), true)
+end
+
+-- The viewport and its bar, built once per window. An old client, or a frame that has no scroll API, gets nil
+-- and the caller keeps the old shape (the content placed directly), so nothing here is load-bearing for a
+-- window that fits.
+function ns.ScrollView(frame, content, step)
+  local host = frame and frame.wpeScroll
+  if not host then
+    if not (frame and content and CreateFrame) then return nil end
+    local ok, made = pcall(CreateFrame, "ScrollFrame", nil, frame)
+    if not ok or not made then return nil end
+    if not (made.SetScrollChild and made.SetVerticalScroll and made.GetVerticalScroll) then return nil end
+    host = made
+    host.wpePixelSkip = true
+    frame.wpeScroll = host
+    if host.EnableMouseWheel then
+      host:EnableMouseWheel(true)
+      host:SetScript("OnMouseWheel", function(_, d) ns.ScrollBy(frame, -d) end)
+    end
+    -- The wheel is taken by the window as well as by the viewport: over a cell it bubbles up to the viewport,
+    -- but over the header, the tabs or the footer it would otherwise do nothing at all.
+    if frame.EnableMouseWheel then
+      frame:EnableMouseWheel(true)
+      if not (frame.GetScript and frame:GetScript("OnMouseWheel")) then
+        frame:SetScript("OnMouseWheel", function(_, d) ns.ScrollBy(frame, -d) end)
+      end
+    end
+    local bar = CreateFrame("Frame", nil, frame)
+    bar.wpePixelSkip = true
+    bar:SetFrameLevel((frame.GetFrameLevel and frame:GetFrameLevel() or 0) + 40)
+    if bar.EnableMouse then bar:EnableMouse(true) end
+    bar.track = bar:CreateTexture(nil, "ARTWORK")
+    bar.track:SetAllPoints()
+    if bar.track.SetColorTexture then bar.track:SetColorTexture(1, 1, 1, 0.05) end
+    bar.thumb = bar:CreateTexture(nil, "OVERLAY")
+    bar.thumb:SetWidth(BAR_W)
+    if bar.thumb.SetColorTexture then bar.thumb:SetColorTexture(1, 1, 1, 0.3) end
+    bar:Hide()
+    -- A thumb follows the cursor as a whole share of the distance it is dragged, in the window's own units.
+    if bar.SetScript and GetCursorPosition then
+      bar:SetScript("OnMouseDown", function(s)
+        if not s.SetScript then return end
+        s:SetScript("OnUpdate", function(self)
+          local h = frame.wpeScroll
+          if not h then return end
+          local _, cy = GetCursorPosition()
+          cy = cy / ((self.GetEffectiveScale and self:GetEffectiveScale()) or 1)
+          local top = self.GetTop and self:GetTop() or 0
+          local th = self.thumb:GetHeight() or 20
+          local span = math.max(1, (h.viewH or 1) - th)
+          local t = ((top - cy) - th * 0.5) / span
+          ns.ScrollTo(frame, t * math.max(0, (h.contentH or 1) - (h.viewH or 1)))
+        end)
+      end)
+      bar:SetScript("OnMouseUp", function(s) s:SetScript("OnUpdate", nil) end)
+    end
+    host.bar = bar
+    -- An opened window starts at its top, whatever it was scrolled to when it was shut.
+    if frame.HookScript then
+      frame:HookScript("OnShow", function() ns.ScrollTo(frame, 0) end)
+    end
+  end
+  host.step = step or host.step
+  if host.content ~= content then
+    host.content = content
+    content:SetParent(host)
+    content:ClearAllPoints()
+    content:SetPoint("TOPLEFT", host, "TOPLEFT", 0, 0)
+    host:SetScrollChild(content)
+    content:Show()
+  end
+  return host
+end
+
+-- Put the viewport where the content used to stand, size the content to all of it and the viewport to the part
+-- that fits, and show the bar only when there is something left over. Returns the visible height.
+function ns.ScrollLayout(frame, content, x, y, w, viewH, contentH, step)
+  if not (frame and content) then return viewH end
+  viewH = math.max(1, viewH or 1)
+  contentH = math.max(viewH, contentH or viewH)
+  local host = ns.ScrollView(frame, content, step)
+  if not host then
+    content:ClearAllPoints()
+    ns.SnapPoint(content, "TOPLEFT", frame, "TOPLEFT", x, y)
+    ns.SnapSize(content, w, contentH)
+    return viewH
+  end
+  ns.SnapPoint(host, "TOPLEFT", frame, "TOPLEFT", x, y)
+  ns.SnapSize(host, w, viewH)
+  ns.SnapSize(content, w, contentH)
+  host:Show()
+  -- A range calculated before pixel snapping can stop one pixel short of the last slot's border.
+  viewH, contentH = host:GetHeight(), content:GetHeight()
+  host.viewH, host.contentH = viewH, contentH
+  host.max = math.max(0, contentH - viewH)
+  if host.bar then
+    if host.max > 0 then
+      host.bar:ClearAllPoints()
+      ns.SnapPoint(host.bar, "TOPRIGHT", frame, "TOPRIGHT", -3, y)
+      ns.SnapSize(host.bar, BAR_W, viewH)
+      host.bar:Show()
+    else
+      host.bar:Hide()
+    end
+  end
+  ns.ScrollTo(frame, host.y or 0)
+  return viewH
+end
+
+-- Growing is anchored on one corner, so a window left high on the screen used to push its own header off the
+-- top: the cap made that shorter, not impossible. The rectangle is moved back inside the screen and written
+-- down the way any other placement is -- a spot the window cannot stand at is not a spot worth remembering.
+function ns.FitOnScreen(frame, dbKey, extraTop, extraRight)
+  if not (frame and frame.GetLeft and frame.GetBottom and UIParent) then return false end
+  local _, _, k = ns.ScreenUnits(frame)
+  local sw, sh = UIParent:GetWidth() or 0, UIParent:GetHeight() or 0
+  if sw <= 0 or sh <= 0 or not k or k <= 0 then return false end
+  local l, b = frame:GetLeft(), frame:GetBottom()
+  local w, h = (frame:GetWidth() or 0) / k, (frame:GetHeight() or 0) / k
+  if not (l and b) or w <= 0 or h <= 0 then return false end
+  local m = SCROLL_MARGIN
+  -- A window can have something hanging off it -- the bank's strip of tabs stands above its top edge -- and that
+  -- part of the footprint has to stay on screen too, so the room it takes is taken off the screen's own edges.
+  local et = extraTop or 0
+  local er = extraRight or 0
+  local nl = math.max(m, math.min(l, sw - m - w - er))
+  local nb = math.max(m, math.min(b, sh - m - h - et))
+  if math.abs(nl - l) < 0.5 and math.abs(nb - b) < 0.5 then return false end
+  ns.PlaceRect(frame, dbKey, nil, nl, nb)
+  return true
 end
 
 -- Changing the corner is a statement about growth, not about position: the window stays on
@@ -535,7 +756,10 @@ function ns.PlaceWindow(frame, dbKey, def)
   frame.wpePlaceSig = sig
   frame:ClearAllPoints()
   if angle then
-    ns.SnapPoint(frame, angle, UIParent, rp, x, y)
+    -- The offsets are the ones PlaceRect wrote down, and they describe a rectangle already on the grid (see the
+    -- note there): snapping them again here would measure the grid from this window's corner instead and move the
+    -- window by a fraction of a pixel on every open, which is the half of the same bug that outlived a reload.
+    frame:SetPoint(angle, UIParent, rp, x, y)
   else
     frame:SetPoint("CENTER")
   end
@@ -740,6 +964,16 @@ local function pocketFrame()
   if f and f:IsShown() and not f.wpeMoving then return f end
 end
 
+-- The only window a pocket may stand against, ride with or be pulled onto: the bags. The bank is not a partner,
+-- on purpose. It is opened around a trip to a vault and shut again, its height is the height of whichever tab is
+-- picked, and while both were up a pocket near it was clamped onto its edge on every resize and towed along with
+-- its drag -- which read as the pocket belonging to the bank after all. A partner is named here once, so the seam
+-- and the carry cannot drift apart on it.
+local function seamWindow(frame)
+  local B = ns.Bags and ns.Bags.frame
+  if frame and B and frame == B then return B end
+end
+
 function ns.PocketSnapOn()
   return (WarpeeDB == nil) or WarpeeDB.pocketSnap ~= false
 end
@@ -748,6 +982,7 @@ end
 -- up with on the other axis. Read before a resize and replayed after it, so a size change
 -- repairs a seam that already held instead of inventing one.
 local function seamOf(mover, partner)
+  if not seamWindow(mover) then return nil end
   local ml, mb, mr, mt = seamRect(mover)
   local pl, pb, pr, pt = seamRect(partner)
   if not (ml and pl) then return nil end
@@ -856,11 +1091,10 @@ local function carryTick()
   carryWalk(c, w)
 end
 
--- How close the pocket stands for the window to tow it. A pocket beside the bags or the bank is part of
--- the pair the player arranged on screen, and one parked a screen away is its own HUD: dragging the
--- window must not drag it back across the display by a delta it was never part of. Twenty points covers
--- the seam the snap uses and the air either side of it. Diagonal air is not a seam: a corner-to-corner
--- pair is two windows, not one block.
+-- How close the pocket stands for the window to tow it. A pocket beside the bags is part of the pair the player
+-- arranged on screen, and one parked a screen away is its own HUD: dragging the window must not drag it back
+-- across the display by a delta it was never part of. Twenty points covers the seam the snap uses and the air
+-- either side of it. Diagonal air is not a seam: a corner-to-corner pair is two windows, not one block.
 local CARRY_REACH = 20
 local function carryNear(a, w)
   local al, ar, at, ab = a:GetLeft(), a:GetRight(), a:GetTop(), a:GetBottom()
@@ -874,9 +1108,8 @@ end
 
 function ns.CarryLift(frame)
   carryStop()
-  -- Only the two lists carry the pocket: a panel or a list dragged past it must not take it along.
-  local B, K = ns.Bags and ns.Bags.frame, ns.Bank and ns.Bank.frame
-  if not (frame and ((B and frame == B) or (K and frame == K))) then return end
+  -- Only the bags carry the pocket: a panel, a list dragged past it, or the bank must not take it along.
+  if not seamWindow(frame) then return end
   local P = ns.Pocket
   local w = P and P.frame
   if not (w and w:IsShown()) then return end
@@ -943,13 +1176,10 @@ end
 -- one with snapping off, is left alone: both are the conditions the seam has always used.
 function ns.PocketSeam()
   if seamBusy or not ns.PocketSnapOn() then return false end
-  local list = { ns.Bags and ns.Bags.frame, ns.Bank and ns.Bank.frame }
-  for i = 1, 2 do
-    local f = list[i]
-    if f and f:IsShown() then
-      local watch = ns.SeamWatch(f)
-      if watch then ns.SeamHeal(watch) return true end
-    end
+  local f = ns.Bags and ns.Bags.frame
+  if f and f:IsShown() then
+    local watch = ns.SeamWatch(f)
+    if watch then ns.SeamHeal(watch) return true end
   end
   return false
 end
@@ -963,15 +1193,18 @@ end
 -- The dock lives inside the pocket's own position record rather than beside it: it is the same window, written
 -- by the same calls, copied into a profile by the same pass and wiped by the same reset. It is only ever
 -- written when a seam really held, so a pocket parked in open air keeps its corner and nothing else.
+-- The window a pocket may stand against. The bags are that window; the bank is not, on purpose: it is a
+-- window opened around a trip to a vault and shut again, its height is the height of whichever tab is picked,
+-- and a pocket that had been filed against it came back from a save standing beside a window that was not
+-- there any more -- or worse, off screen once the bank's shorter tab was picked. A stale dock naming the bank
+-- is forgotten rather than carried (see PocketDockPlace).
 local function dockWindow(key)
   if key == "bags" then return ns.Bags and ns.Bags.frame end
-  if key == "bank" then return ns.Bank and ns.Bank.frame end
 end
 
 local function dockName(frame)
-  local B, K = ns.Bags and ns.Bags.frame, ns.Bank and ns.Bank.frame
+  local B = ns.Bags and ns.Bags.frame
   if frame and B and frame == B then return "bags" end
-  if frame and K and frame == K then return "bank" end
 end
 
 -- The dock a drop leaves behind: written when the pocket is standing on a seam once the drop has had its
@@ -982,16 +1215,13 @@ function ns.PocketDockFromSeam()
   local rec = WarpeeDB and WarpeeDB.pocketPos
   local w = pocketFrame()
   if not (rec and w) or not ns.PocketSnapOn() then return false end
-  local list = { ns.Bags and ns.Bags.frame, ns.Bank and ns.Bank.frame }
-  for i = 1, 2 do
-    local f = list[i]
-    local key = f and dockName(f)
-    if key and f:IsShown() then
-      local rel = seamOf(f, w)
-      if rel then
-        rec.dock = { win = key, side = rel.side, align = rel.align }
-        return true
-      end
+  local f = ns.Bags and ns.Bags.frame
+  local key = f and dockName(f)
+  if key and f:IsShown() then
+    local rel = seamOf(f, w)
+    if rel then
+      rec.dock = { win = key, side = rel.side, align = rel.align }
+      return true
     end
   end
   rec.dock = nil
@@ -1008,6 +1238,12 @@ function ns.PocketDockPlace(w)
   -- Snapping is the player's switch over whether the pocket belongs to the window at all, and a dock is only
   -- that same belonging remembered: with it off the pocket is its own piece of screen, dock or no dock.
   if not (frame and d and d.side) or not ns.PocketSnapOn() then return false end
+  if not dockWindow(d.win) then
+    -- The dock names a window that is not a partner any more -- the bank was one -- so it is forgotten here
+    -- instead of being carried for the session and read again on every place.
+    rec.dock = nil
+    return false
+  end
   local ml, mb, mr, mt = seamRect(dockWindow(d.win))
   if not ml then return false end
   local pw, ph = frame:GetWidth() or 0, frame:GetHeight() or 0
@@ -1070,18 +1306,15 @@ function ns.SeamDrop(mover)
     seamBusy = false
     return
   end
-  local list = { ns.Bags and ns.Bags.frame, ns.Bank and ns.Bank.frame }
-  for i = 1, 2 do
-    local f = list[i]
-    if f and f ~= partner and f:IsShown() then
-      local rel = seamOf(f, partner)
-      if rel then
-        seamBusy = true
-        ns.SetAngle(partner, "pocketPos", seamCorner(rel))
-        seamFix(f, partner, rel, "pocketPos", "CENTER")
-        seamBusy = false
-        return
-      end
+  local f = ns.Bags and ns.Bags.frame
+  if f and f ~= partner and f:IsShown() then
+    local rel = seamOf(f, partner)
+    if rel then
+      seamBusy = true
+      ns.SetAngle(partner, "pocketPos", seamCorner(rel))
+      seamFix(f, partner, rel, "pocketPos", "CENTER")
+      seamBusy = false
+      return
     end
   end
 end

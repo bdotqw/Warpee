@@ -708,9 +708,10 @@ function Fav:Places(on)
   -- this one only asks for it when the state flips. It is the row's own pass and never a layout of the window
   -- -- the page is settled from the row's height alone (see Bags:SyncRows), so nothing under it is restated or
   -- moved by a point.
+  local n = self:Capacity()
   local bare = (not on) and true or nil
   if bare then
-    for i = 1, (self.max or 0) do
+    for i = 1, n do
       if list[i] then bare = nil; break end
     end
   end
@@ -719,7 +720,7 @@ function Fav:Places(on)
     self:Refresh()
     return
   end
-  for i = 1, (self.max or 0) do
+  for i = 1, n do
     local g = self.ghosts[i]
     if g and not list[i] then g:SetQuiet(not on) end
   end
@@ -802,8 +803,7 @@ function Fav:Apply(bags, x, top, size, gap)
   -- only shows is not something to write into from here.
   self.add:SetShown(not bags.snap)
 
-  local cols = bags.cols or 14
-  local n = math.min(cols, MAX_SLOTS)
+  local n = self:Capacity()
   if not self.warmed then self:Warm() end
   -- The cells always start under the caption, whatever height the row reports to the page: the bare state
   -- below shortens only what the row is worth, never where its cells sit.

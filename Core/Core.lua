@@ -987,10 +987,6 @@ local function onLogin()
   HookBagToggles()
   WarpeeDB.bankTabSel = WarpeeDB.bankTabSel or {}
   if ns.Bank then ns.Bank:HideBlizzard() end
-  -- The bank's own pool is warmed a few seconds after login rather than here: a live cell cannot be built
-  -- in combat, so the pool has to be waiting before the fight, but its frames are the same a normal open
-  -- builds and must not be paid for on the login path or in front of the player. See View:Warm in Bank.lua.
-  if ns.Bank and ns.Bank.Warm then C_Timer.After(3, function() ns.Bank:Warm() end) end
   if ns.ApplyLocaleText then ns.ApplyLocaleText() end
   if ns.ApplyMinimapIcon then ns.ApplyMinimapIcon() end
   if C_CVar and C_CVar.SetCVarBitfield then
@@ -1485,8 +1481,8 @@ end
 SLASH_WARPEE1 = "/warpee"
 SLASH_WARPEE2 = "/wpe"
 SlashCmdList["WARPEE"] = function(msg)
-  local arg = ((msg or ""):match("^%s*(%S*)") or ""):lower()
-  if arg == "welcome" and ns.Welcome then
+  local word = ((msg or ""):match("^%s*(%S*)") or ""):lower()
+  if word == "welcome" and ns.Welcome then
     ns.Welcome:Reopen()
     return
   end

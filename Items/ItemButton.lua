@@ -1279,6 +1279,23 @@ function ns.BadgeSample(key)
   return ns.L[d.p]
 end
 
+-- Every string a text badge can draw. One record is BoE on one piece, WuE on the next and BoA on an
+-- account-bound one, and they are not the same width: a placement tuned on the narrow sample (BoE) let the
+-- wide one (WuE) cross the cell's edge. The panel measures and shows all of them, so what is saved there fits
+-- whichever one a piece wears (see OptionBadges).
+local BIND_SAMPLES = { "BoE", "WuE", "BoA" }
+
+function ns.BadgeSamples(key)
+  local d = BADGE[key]
+  if not (d and d.p) then return nil end
+  if key == "bind" then
+    local out = {}
+    for _, k in ipairs(BIND_SAMPLES) do out[#out + 1] = ns.L[k] end
+    return out
+  end
+  return { ns.BadgeSample(key) }
+end
+
 local function badgeObj(b, key)
   if key == "count" then return b.Count or _G[(b:GetName() or "") .. "Count"] end
   return b[key]
@@ -2462,10 +2479,16 @@ local function ringSavedCell(cell, mode, key, whoClass, whoLvl, own, sig)
   -- A verdict belongs to the item it was made for: a cell the layout handed another piece is asked again,
   -- or it would wear the answer for whatever stood there before. And it belongs to a class and a level: a
   -- level gained since the cell was painted changes the answer for the very same link, so the stamp is part
-  -- of the question, not only the link.
-  if canUse == nil or cell.wpeSnapFor ~= cell.link or cell.wpeSnapWho ~= sig then
+  -- of the question, not only the link. And it belongs to the answers the readers hold: the item's data
+  -- landing drops the verdicts taken before the client described it and moves VerdictGen, and a cell that kept
+  -- the old answer kept a guess -- a warlock-only cloth piece read "yes" on its type alone while the data was
+  -- cold, and stayed unringed for the hunter after the client knew it, until the box was closed and opened.
+  local gen = ns.VerdictGen or 0
+  if canUse == nil or cell.wpeSnapFor ~= cell.link or cell.wpeSnapWho ~= sig
+     or cell.wpeSnapGen ~= gen then
     canUse = ns.SnapshotCanUse and ns.SnapshotCanUse(cell.link, whoClass, whoLvl, own)
     cell.wpeSnapFor, cell.wpeSnapWho, cell.wpeCU, cell.wpeCanUse = cell.link, sig, canUse, canUse
+    cell.wpeSnapGen = gen
     -- The whole paint key, not just the verdict: the layout's own paint compares link, count and answer, and
     -- a cell missing its count looked like one never drawn -- it was redrawn, the quality ring came back over
     -- the red, and this pass put the red back, which is a ring flickering.

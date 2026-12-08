@@ -1976,6 +1976,20 @@ local function rememberRep(key, bag, slot)
   foldRep[key] = { bag = bag, slot = slot }
 end
 
+-- One cell, or its own? Gear is one piece per id: armor and weapons every one of them, and profession
+-- gear too -- a tool or an accessory is a thing carried, not a pile. Folding two identical pieces would
+-- draw one cell and lose the other outright, because a gear cell never draws a folded sum (that number
+-- belongs to stacks), so the second piece would not even show as a 2. Items the rows count across the
+-- bags (ns.CountMany) are the other way round: one per slot and never stacked, so the fold is the only
+-- place their total can be drawn, and they fold whether the setting is on or not.
+local function folds(m, combine, always)
+  if not (m.id and (combine or always)) then return false end
+  if m.isGear or m.battlepet or m.keystone then return false end
+  -- Gear by class, which is where profession gear is named: buildMeta only calls armor and weapons gear.
+  if ns.GearItem and ns.GearItem(m.id) then return false end
+  return true
+end
+
 local function bucketsCore(snap, snapMode, bagList, reagentBag, memory)
   ensureFilters()
   -- A memory means this pass reconciles against last pass's slot order, so it must also record the
@@ -2066,7 +2080,7 @@ local function bucketsCore(snap, snapMode, bagList, reagentBag, memory)
     -- their number can appear is a fold. The one guard the setting keeps is the stack-splitting windows --
     -- a hand-over needs every physical stack pickable, so they stay apart there like any other fold.
     local always = m.id and ns.CountMany(m.id) and not split
-    local canMerge = (combine or always) and m.id and not (m.isGear or m.battlepet or m.keystone)
+    local canMerge = folds(m, combine, always)
     if canMerge then
       dest.byId = dest.byId or {}
       local prev = dest.byId[m.id]

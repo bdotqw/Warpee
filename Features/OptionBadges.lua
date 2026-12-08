@@ -57,6 +57,24 @@ function factories.badges(parent, spec)
 
   local function factor() return PREV / bg.cell() end
 
+  -- The widest string a text badge can draw, measured in the face the preview draws it in, and left on the
+  -- label. One record is BoE on one piece, WuE on the next and BoA on an account-bound one, and BoE is the
+  -- narrowest of them: tuned against it, a placement looked right here and crossed the cell's edge the first
+  -- time a warbound piece stood in the grid. The preview shows the widest and the fit below measures it, so
+  -- what the panel saves fits every label the badge can wear.
+  local function widestSample(o, key)
+    local list = ns.BadgeSamples and ns.BadgeSamples(key) or nil
+    if not list then return nil end
+    local best, bw = nil, nil
+    for _, s in ipairs(list) do
+      o:SetText(s)
+      local w = o:GetStringWidth() or 0
+      if bw == nil or w > bw + 0.0001 then best, bw = s, w end
+    end
+    if best then o:SetText(best) end
+    return best or "", bw or 0
+  end
+
   local function measure(key)
     local d = ns.BADGE[key] or ns.BADGES[1]
     -- Read everything off the resolved def's key, not the raw argument: the fallback above is only real
@@ -79,7 +97,8 @@ function factories.badges(parent, spec)
       return sz, sz
     end
     local o = art[key]
-    return o:GetStringWidth() or 0, o:GetStringHeight() or 0
+    local _, w = widestSample(o, key)
+    return w, o:GetStringHeight() or 0
   end
 
   local function span(key)
@@ -142,7 +161,7 @@ function factories.badges(parent, spec)
         -- Through the same helper the grid draws with, so the preview shows the floor where
         -- the floor is what decides the size. It is magnified by f, not drawn at f.
         ns.SetOutlined(o, math.floor(ns.BadgeSize(d.key, bg.cell(), g) * f + 0.5))
-        o:SetText(ns.BadgeSample(d.key) or d.key)
+        o:SetText(widestSample(o, d.key) or ns.BadgeSample(d.key) or d.key)
         o:SetTextColor(cr, cg, cb, dim)
       end
       -- Through the per-badge frame the cells also use, so the order from the list is the order the
