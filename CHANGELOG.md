@@ -1,9 +1,15 @@
-## 14.9
+## 15.0
 
-- Improved, the check that a piece can be equipped or used is more accurate: the red ring is rarer and fires less often by mistake.
-- Changed, the bags and the bank stop at 78% of the screen and their content scrolls inside them, with the scroll bar only when a row is left over.
-- Fixed, identical profession gear no longer folds into one cell under Combine stacks: every piece is drawn on its own.
+- Optimized, opening and closing the windows.
+- Fixed, the red outline on recipes: a recipe you can learn is no longer outlined because of the item it makes.
+- Fixed, the "Gear craft rank" switch now works in another character's saved bags as well.
+- Fixed, the Add button next to Favorites opens Popular with the pocket turned off.
+- Fixed, your own currency row no longer appears under another character's saved bags.
+- Fixed, the pocket no longer appears on its own after another character's bags close.
 
-- Улучшена проверка возможности экипировки и использования предметов: красная обводка стала точнее и реже срабатывает ошибочно.
-- Изменено поведение сумок и банка: высота окна ограничена 78% экрана, а содержимое прокручивается внутри.
-- Исправлено объединение одинакового профессионального снаряжения: при включённой настройке «Объединять стопки» каждая вещь теперь отображается отдельно.
+- Оптимизировано открытие и закрытие окон.
+- Исправлено: изучаемый рецепт больше не обводится красным из-за предмета, который он создаёт.
+- Исправлено: настройка «Тир крафта снаряжения» теперь работает и в сохранённых сумках другого персонажа.
+- Исправлено: кнопка «Добавить» у «Избранного» снова открывает «Популярное», когда карман выключен.
+- Исправлено: своя строка валют больше не появляется под сохранёнными сумками другого персонажа.
+- Исправлено: карман больше не появляется сам после закрытия сумок другого персонажа.
