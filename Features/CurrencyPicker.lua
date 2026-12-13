@@ -612,6 +612,9 @@ end
 -- Called by Features/Currencies.lua when the tracking changes: the ticks are repainted, the client is
 -- not asked again.
 function Pick:Refresh()
+  -- A closed panel has no ticks to move: the walk on its next open fills the whole list, so reading the
+  -- client here paid the watched-list read on every bag open for nothing.
+  if not (self.frame and self.frame:IsShown()) then return end
   -- Called by Features/Currencies.lua right after it asks the client to flip the track flag -- and the
   -- client has not always answered by the time this returns. So the read waits one frame and folds into a
   -- single pass: a tick then paints once, with the flag in hand, rather than twice -- once stale and once
@@ -622,9 +625,19 @@ function Pick:Refresh()
   C_Timer.After(0, function()
     self.refreshPending = nil
     if ns.Cur and ns.Cur.ReadWatched and C_CurrencyInfo then
-      local ids, on = {}, {}
-      ns.Cur.ReadWatched(C_CurrencyInfo, ids)
-      for i = 1, #ids do on[ids[i].id] = true end
+      local on = {}
+      -- The row module has just read the whole watched list -- a flip runs Cur:Apply(true) before this pass --
+      -- and the picker needs the same ids. Asking the client a second time paid the same read twice for one
+      -- click. A read older than half a second is not trusted: the flag may have moved since.
+      local rows, at, now = ns.Cur.rows, ns.Cur.readAt, GetTime and GetTime()
+      if rows and at and now and (now - at) < 0.5
+         and (not ns.Cur.IsCurrent or ns.Cur:IsCurrent()) then
+        for i = 1, #rows do on[rows[i].id] = true end
+      else
+        local ids = {}
+        ns.Cur.ReadWatched(C_CurrencyInfo, ids)
+        for i = 1, #ids do on[ids[i].id] = true end
+      end
       for i = 1, #list do
         local e = list[i]
         if not e.header and e.id then e.watched = on[e.id] and true or nil end

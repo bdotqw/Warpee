@@ -278,11 +278,24 @@ function Vault:Chars(includeHidden, mode)
   return out
 end
 
+-- How many characters other than this one have something saved for the mode. Only the count is wanted,
+-- and the list behind it costs a table, a name split and a sort per character: asked from here it is read
+-- straight off the records. The filter is the one Vault:Chars applies with includeHidden (hidden characters
+-- are counted, as they always were; whether they are listed is the picker's business, not this number's).
+-- Bags:BrowseState paid the list on every pass that carries it -- the end of every layout and
+-- every window close -- for two counts.
 function Vault:Others(mode)
+  local v = store()
+  if not v then return 0 end
   local own = self:Owner()
+  local f = mode and (FIELD[mode] or "bank") or nil
   local n = 0
-  for _, e in ipairs(self:Chars(true, mode)) do
-    if e.key ~= own then n = n + 1 end
+  for key, c in pairs(v.chars) do
+    if key ~= own and type(c) == "table" then
+      local keep
+      if f then keep = hasBags(c[f]) else keep = (c.bank or c.inv) end
+      if keep then n = n + 1 end
+    end
   end
   return n
 end

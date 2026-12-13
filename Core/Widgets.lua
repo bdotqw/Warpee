@@ -161,7 +161,12 @@ end
 
 function ns.PaintCharTag(b, name, class)
   if not b then return end
-  b.Text:SetText(name or "?")
+  -- The text is written only when it differs: a SetText re-lays the glyphs, the width measured below is
+  -- the RIGHT edge the slot count and the currency switch are chained off, and a re-layout that lands the
+  -- run on the neighbour pixel moves that whole line. Nothing on the tag changed between two passes of the
+  -- same window (see ns.FontOnce for the same fault in the face).
+  local text = name or "?"
+  if b.Text:GetText() ~= text then b.Text:SetText(text) end
   local col = class and RAID_CLASS_COLORS and RAID_CLASS_COLORS[class]
   b.wpeClassColor = col
   if col then b.Text:SetTextColor(col.r, col.g, col.b) else b.Text:SetTextColor(Theme:C(b.wpeInkKey or "text")) end
@@ -463,6 +468,19 @@ function ns.PlaceRect(frame, dbKey, angle, l, b, fallback)
   -- on 126, and every nudge of one point from the rounded number fell back onto the pixel it started from.
   l, b = ns.SnapValue(frame, l), ns.SnapValue(frame, b)
   local x, y = cornerOffsets(angle, l, b, w, h, sw, sh)
+  -- A rectangle the window already stands on is not applied again. Clearing and setting the points makes the
+  -- client resolve every anchor under the window once more, and that is the expensive part of a Show: a Show
+  -- with nothing to re-anchor is cheap, the same Show after a placement is not (see PlaceWindow), and a window
+  -- anchored by its right edge derives its left edge -- the edge every cell and
+  -- every caption starts from -- out of that subtraction. The screen's far edge is not a whole number of
+  -- pixels at a fractional ui scale, so the offset the same rectangle asks for is never bit-identical to the
+  -- one it carries and the re-place ran on every pass: that is the reported one-pixel step of the labels, and
+  -- it was seen in the two right-hand corners only. The record is the spot last applied, with the screen it
+  -- was measured on. Answers false when it left the window where it stood.
+  local sig = ("%s|%.2f|%.2f|%.3f|%.3f"):format(angle, x, y, sw, sh)
+  local anchored = not frame.GetNumPoints or frame:GetNumPoints() > 0
+  if frame.wpeRectSig == sig and anchored then return false end
+  frame.wpeRectSig = sig
   frame:ClearAllPoints()
   frame:SetPoint(angle, UIParent, angle, x, y)
   ns.AlignToScreen(frame)
@@ -504,7 +522,10 @@ function ns.Rebase(frame, dbKey, fallback)
   if not frame then return end
   local l, b = frame:GetLeft(), frame:GetBottom()
   if not (l and b) then return end
-  ns.PlaceRect(frame, dbKey, nil, ns.SnapValue(frame, l), ns.SnapValue(frame, b), fallback)
+  -- Rebase is called from every layout pass, and the rectangle it works out is read off the window itself,
+  -- so on a pass that changed nothing it is the one the window already stands on: PlaceRect then leaves it
+  -- alone and there is nothing for a profile to be told about. A pass that really moved it still goes through.
+  if ns.PlaceRect(frame, dbKey, nil, ns.SnapValue(frame, l), ns.SnapValue(frame, b), fallback) == false then return end
   if ns.Profiles and ns.Profiles.SyncActive then ns.Profiles:SyncActive() end
 end
 
@@ -664,29 +685,45 @@ function ns.ScrollLayout(frame, content, x, y, w, viewH, contentH, step)
   viewH = math.max(1, viewH or 1)
   contentH = math.max(viewH, contentH or viewH)
   local host = ns.ScrollView(frame, content, step)
+  -- Everything this window draws -- every cell, every caption -- is a child of the content frame, and a point
+  -- or a size written to it makes the client resolve that whole subtree again. On a window that grows from its
+  -- right edge the content's own left edge comes out of that resolve, a fraction of a pixel off at a ui scale
+  -- that is not a whole number of pixels per point, and the glyph runs are laid out again from it: that is the
+  -- reported one-pixel step, and it was seen in the two right-hand corners only. This pass runs on every
+  -- layout, so the same numbers are not written twice; the signature is over the numbers themselves, so a pass
+  -- that changed anything still writes them.
+  local sig = ("%.4f|%.4f|%.4f|%.4f|%.4f"):format(x, y, w, viewH, contentH)
   if not host then
-    content:ClearAllPoints()
-    ns.SnapPoint(content, "TOPLEFT", frame, "TOPLEFT", x, y)
-    ns.SnapSize(content, w, contentH)
+    if content.wpeLayoutSig ~= sig then
+      content.wpeLayoutSig = sig
+      content:ClearAllPoints()
+      ns.SnapPoint(content, "TOPLEFT", frame, "TOPLEFT", x, y)
+      ns.SnapSize(content, w, contentH)
+    end
     return viewH
   end
-  ns.SnapPoint(host, "TOPLEFT", frame, "TOPLEFT", x, y)
-  ns.SnapSize(host, w, viewH)
-  ns.SnapSize(content, w, contentH)
-  host:Show()
-  -- A range calculated before pixel snapping can stop one pixel short of the last slot's border.
-  viewH, contentH = host:GetHeight(), content:GetHeight()
-  host.viewH, host.contentH = viewH, contentH
-  host.max = math.max(0, contentH - viewH)
-  if host.bar then
-    if host.max > 0 then
+  if host.wpeLayoutSig ~= sig then
+    host.wpeLayoutSig = sig
+    ns.SnapPoint(host, "TOPLEFT", frame, "TOPLEFT", x, y)
+    ns.SnapSize(host, w, viewH)
+    ns.SnapSize(content, w, contentH)
+    -- A range calculated before pixel snapping can stop one pixel short of the last slot's border.
+    viewH, contentH = host:GetHeight(), content:GetHeight()
+    host.viewH, host.contentH = viewH, contentH
+    host.max = math.max(0, contentH - viewH)
+    if host.bar and host.max > 0 then
       host.bar:ClearAllPoints()
       ns.SnapPoint(host.bar, "TOPRIGHT", frame, "TOPRIGHT", -3, y)
       ns.SnapSize(host.bar, BAR_W, viewH)
-      host.bar:Show()
-    else
-      host.bar:Hide()
     end
+  else
+    -- Nothing was written, so the rectangle the last pass measured is still the one on screen.
+    viewH, contentH = host.viewH or viewH, host.contentH or contentH
+    host.max = math.max(0, contentH - viewH)
+  end
+  host:Show()
+  if host.bar then
+    if host.max > 0 then host.bar:Show() else host.bar:Hide() end
   end
   ns.ScrollTo(frame, host.y or 0)
   return viewH
@@ -739,8 +776,8 @@ function ns.PlaceWindow(frame, dbKey, def)
   local rp = angle and (ns.CornerOk(rec.rp) or angle)
   local x, y = (rec and rec.x) or 0, (rec and rec.y) or 0
   -- Putting a window back in place clears its anchors and sets them again, and the client answers that by
-  -- resolving every anchor under it on the next Show. On the bag window that is 7668 regions: the open's own
-  -- bench puts a Show that has nothing to re-anchor at 7 ms and the same Show after a placement at 35. So the
+  -- resolving every anchor under it on the next Show. On the bag window that is thousands of regions, and the
+  -- Show after a placement is the expensive one. So the
   -- placement only runs when the spot it would apply is not the one the window already has -- the record it
   -- last applied is kept on the frame, with the screen size beside it, since a resolution change moves every
   -- window. A drag writes the new spot to the record and the frame is already there, which costs one placement

@@ -7,8 +7,8 @@ local addonName, ns = ...
 -- 115xx, and the ranges never meet. That is the only test that holds -- WOW_PROJECT_ID cannot
 -- tell Forever apart from retail, since the early betas still answered MAINLINE.
 --
--- The Lua harness slices these files and has no client, so the fallback keeps every gate on the
--- retail path there.
+-- These files are also read outside the client, where GetBuildInfo is absent: the fallback keeps every gate
+-- on the retail path there.
 local build
 if GetBuildInfo then build = select(4, GetBuildInfo()) end
 build = tonumber(build) or 120105

@@ -730,7 +730,7 @@ function Bags:Build()
       Bags:UpdateCharTag()
     end
     -- The pool does not sleep with the window any more: hiding it here only moved a re-open's cost from
-    -- the window's Show to the cells' (~0.18 ms a cell, thirty-six milliseconds over two hundred), and it
+    -- the window's Show to the cells' own Show, and it
     -- made every open re-show the whole grid. A cell that is never hidden is shown again for nothing, and
     -- a cell drawn under a hidden window is not drawn -- the client skips the subtree. The pass that
     -- follows still hides every cell it does not claim, so the pool ends up as small as the window needs.
@@ -1064,7 +1064,17 @@ function Bags:Build()
   ns.IconSilhouette(pocket, pocketIcon)
   self.pocketBtn = pocket
 
+  -- The box is built holding nothing, and that is the state the guard below compares against: the client's
+  -- own event on a fresh box carries "" while the field would still be nil, so nil would read as an edit.
+  self.searchText, self.query = "", ""
   local search = ns.CreateSearchBox(f, function(text)
+    -- A text-changed event that did not change the text is not an edit: the client fires OnTextChanged when
+    -- the box is shown, focused, or has its text re-set, and the pass that follows repaints every cell for a
+    -- picture that is already right -- at the vault a cold open painted every cell twice, and the second pass
+    -- was this callback answering an event no keystroke had caused. The value compared is the raw text the
+    -- event carried, so a real edit still runs, case-only changes included.
+    if text == self.searchText then return end
+    self.searchText = text
     self.query = (text or ""):lower()
     -- The chip's count waits for the typing to settle (see Bags:ArmTransfer). The query is marked as
     -- still being typed and one timer per burst clears the mark, so only the word's final state is ever
@@ -1583,6 +1593,9 @@ end
 
 function Bags:Layout(capture, light)
   applyDensity(self.iconSize)
+  -- Cleared here as well as around the dim call below: a pass that took an error between the two must not
+  -- leave the next interaction edge thinking a full pass is still in flight.
+  self.inPass = nil
   ns.ReportEntry()
   self:Build()
   if not (self.frame and self.content and self.gaugeBg and self.gaugeFill
@@ -1620,22 +1633,28 @@ function Bags:Layout(capture, light)
   -- Faces stand still under a geometry change; the trailing full pass re-dresses them.
   if not light then
   self.fontPath = ns.Fonts:Current()
-  if self.title then self.title:SetFont(self.fontPath, FONT, ns.OutlineFlags()) end
+  if self.title then ns.FontOnce(self.title, self.fontPath, FONT, ns.OutlineFlags()) end
   if self.money then
-    self.money:SetFont(self.fontPath, FONT + 1, ns.OutlineFlags())
+    ns.FontOnce(self.money, self.fontPath, FONT + 1, ns.OutlineFlags())
     Theme:Money(self.money)
   end
-  if self.reagentLabel then self.reagentLabel:SetFont(self.fontPath, ns.HeadSize(FONT - 4), ns.OutlineFlags()) end
+  if self.reagentLabel then ns.FontOnce(self.reagentLabel, self.fontPath, ns.HeadSize(FONT - 4), ns.OutlineFlags()) end
   if self.bagLabels then
-    for i = 1, #self.bagLabels do self.bagLabels[i]:SetFont(self.fontPath, ns.HeadSize(FONT - 4), ns.OutlineFlags()) end
+    for i = 1, #self.bagLabels do ns.FontOnce(self.bagLabels[i], self.fontPath, ns.HeadSize(FONT - 4), ns.OutlineFlags()) end
   end
-  if self.slotText then self.slotText:SetFont(self.fontPath, FONT - 3, ns.OutlineFlags()) end
+  if self.slotText then ns.FontOnce(self.slotText, self.fontPath, FONT - 3, ns.OutlineFlags()) end
   if self.search then
-    self.search:SetFont(self.fontPath, FONT - 2, ns.OutlineFlags())
-    if self.search.Hint then self.search.Hint:SetFont(self.fontPath, FONT - 2, ns.OutlineFlags()) end
+    ns.FontOnce(self.search, self.fontPath, FONT - 2, ns.OutlineFlags())
+    if self.search.Hint then ns.FontOnce(self.search.Hint, self.fontPath, FONT - 2, ns.OutlineFlags()) end
   end
-  if self.txBtn then self.txBtn.Text:SetFont(self.fontPath, FONT - 2, ns.OutlineFlags()) end
-  if self.charTag then self.charTag.Text:SetFont(self.fontPath, FONT - 3, ns.OutlineFlags()); self:UpdateCharTag() end
+  if self.txBtn then ns.FontOnce(self.txBtn.Text, self.fontPath, FONT - 2, ns.OutlineFlags()) end
+  if self.charTag then
+    -- The tag's own face is what the slot count and the currency switch are chained off (their LEFT is the
+    -- tag's RIGHT), so a re-layout here moves the whole run beside it: seen as the count stepping one
+    -- pixel on a pass that changed no number (see ns.FontOnce).
+    ns.FontOnce(self.charTag.Text, self.fontPath, FONT - 3, ns.OutlineFlags())
+    self:UpdateCharTag()
+  end
   if self.frame and self.frame.wpeBar then
     self.frame.wpeBar:Fonts(self.fontPath, FONT - 4)
     self.frame.wpeBar:Size(ns.Density(self.iconSize).moveH)
@@ -1746,8 +1765,7 @@ function Bags:Layout(capture, light)
     -- block and every cell behind it stood for a slot it did not hold a moment ago.
     -- "No section" has two spellings, nil and false, and a cell that never went through a grouped pass carries
     -- nil while the grid compares against false. Left un-normalised the two count as a change on every pass, and
-    -- the whole run of cells dropped its paint and repainted (41 cells, thirteen milliseconds an open) for a
-    -- view flag that had not moved at all.
+    -- the whole run of cells dropped its paint and repainted for a view flag that had not moved at all.
     local cellCat = b.wpeCat or false
     -- The run and the trade kind are read the same way: `false` for "none" from the reader, `nil` on a cell that
     -- never had one written. One spelling on both sides, or the comparison is true forever.
@@ -1794,7 +1812,7 @@ function Bags:Layout(capture, light)
   end
 
   -- The grid itself, both views: every cell's turn -- its slot, its point and its picture -- is in here,
-  -- and the eight-millisecond slice of a cold read is not, because the reads go to their own queue
+  -- and the sliced cold read is not, because the reads go to their own queue
   -- (Items/ItemRules.lua).
   local contentH
   if self:CatMode() then
@@ -2125,7 +2143,14 @@ function Bags:Layout(capture, light)
   if self.pocketBtn then
     self.pocketBtn:SetShown(POCKET_BTN and ns.Pocket and ns.Pocket:Enabled() and true or false)
   end
+  -- A context edge moved by this pass's own VendorState used to repaint the whole pool here, and the tail of
+  -- this pass repaints it again (ApplySearch, BrowseState): two full passes one after the other for one open.
+  -- The flag lets RefreshBagDim keep what only it can do
+  -- -- move the blocked generation and drop the armed query -- and leave the cells to the pass already
+  -- running. The generation still moves before the tail, so the tail asks the client again per cell.
+  self.inPass = true
   self:VendorState()
+  self.inPass = nil
   -- The snapshot is the one thing here that costs a scan of every bag, and a plain
   -- repaint cannot change it: same cells, same contents, same picture. Only the points
   -- that open the window or move what is in it ask for the capture.
@@ -2137,6 +2162,11 @@ function Bags:Layout(capture, light)
   if self.bagWindow and self.bagWindow:IsShown() then self:LayoutBagWindow() end
   self:UpdateMeta()
   self:ApplySearch()
+  -- What this pass leaves the dim rules answering, kept on the window. An edge that arrives after it with
+  -- the same answer has nothing to draw, and that second pass is exactly what a cold open paid twice: the
+  -- client's own item-context event lands on the same frame as the window and repainted the whole pool for
+  -- a picture the pass had just drawn (see the gate in ns.RefreshBagDim).
+  self.dimPainted = ns.DimSig and ns.DimSig() or nil
   if ns.Pocket then ns.Pocket:Refresh() end
   -- What the next open compares against. A light pass returned above: it moved points, not the picture.
   -- A full pass repaints everything it deferred while the window was shut, so every deferred flag is
@@ -2175,7 +2205,7 @@ function Bags:SlotsMoved()
   -- A container the last pass never recorded is not a container that moved. The grouped view records none of
   -- them -- its plan is filed by the category list and never walks the bags as blocks -- and reading a missing
   -- entry as zero made every grouped open answer "a bag grew": the full pass, forever, which is the whole of
-  -- why a warm grouped open cost 28 ms against the grid's 4-7. A container that really changes raises a bag
+  -- why a warm grouped open paid a pass the grid never did. A container that really changes raises a bag
   -- event, and that fills the dirty set, which the open checks on its own.
   for _, bag in ipairs(ns.playerBags) do
     local was = have[bag]
@@ -2236,10 +2266,9 @@ end
 -- Whether the open needs the full pass. The first open of a session always does; after that only a change
 -- the last full pass could not have carried does: style, face, geometry, view, a slot count, a snapshot.
 function Bags:NeedsLayout()
-  -- Why this open is paying for the full pass, one word per question that said yes. The addon itself never reads
-  -- it -- the decision is made by the answers, not by the word -- but the harness does (tools/luachk,
-  -- cat-warm-open-test.lua), so a test can name the branch that fired rather than only "it was slow" being
-  -- measurable. A recorded reference to a literal, no string built.
+  -- Why this open is paying for the full pass, one word per question that said yes. Nothing in the addon reads
+  -- it -- the decision is made by the answers, not by the word -- but it names the branch, so an open that
+  -- looked slow is explained instead of guessed at. A recorded reference to a literal, no string built.
   local function yes(why) self.openPath = why; return true end
   if not (self.byKey and self.openSig) then return yes("first") end
   -- A pool warmed in combat refused its cells: the last pass drew only what it could, and a warm open
@@ -2249,7 +2278,7 @@ function Bags:NeedsLayout()
   -- The grouped view used to take the full pass on every open, because nothing in the signature above says
   -- what its plan is made of: the buckets are filed by the category list, not by the geometry, and the plan
   -- was dropped with the window. So a warm grouped open re-filed every slot, laid the sections out again and
-  -- walked every cell's paint guard -- 28 ms against the grid's 4-7 on the same bags. It is a full pass only
+  -- walked every cell's paint guard. It is a full pass only
   -- when the picture it left is no longer the right one: the list (a category renamed, reordered, hidden,
   -- re-pinned or folded, a different search) or a bag that moved while the window was shut.
   if self:CatMode() then
@@ -2268,6 +2297,9 @@ end
 -- the status the header reads off the world. A cell is repainted where it stands, exactly as the
 -- incremental pass does while the window is up; nothing is re-placed and no slot is re-read in bulk.
 function Bags:Resume()
+  -- The warm open's own VendorState (at its tail) is the only pass over the cells this open makes, so the
+  -- mark that says "a full pass is running" must be down here whatever the last pass left behind.
+  self.inPass = nil
   -- A row that was cold (built in combat, when the cell factory refuses) has nothing to show, and the
   -- open is its first chance to build out of combat. A row that exists and did not change needs nothing.
   if (ns.Recent and ns.Recent.cold) or (ns.Fav and ns.Fav.cold) then
@@ -2287,15 +2319,22 @@ function Bags:Resume()
     end
     self.openLocks = nil
   end
-  if self.openPaint then
+  local paint = self.openPaint
+  if paint then
     self.openPaint = nil
-    -- No links are dropped: the paint guard compares the verdict ring as well, so the walk below repaints the
-    -- cells whose ring moved and leaves the rest of the pool alone. The rows and the pocket are painted off
-    -- the same cells.
-    for i = 1, (self.shown or 0) do
-      local b = self.pool and self.pool[i]
-      if b then
-        ns.UpdateItemButton(b); self:ApplyToButton(b)
+    if type(paint) == "table" then
+      -- Only the cells that hold a link whose verdict moved while the window was shut. RepaintLinks walks
+      -- the pool, but a cell that does not hold one of these links is never handed to the paint: a verdict
+      -- for a bank piece costs the bags no cells at all, not a whole-pool pass.
+      if self.RepaintLinks then self:RepaintLinks(paint) end
+    else
+      -- A wholesale repaint (an item-cache event) is not one link's business: every cell is painted, and
+      -- the guard inside the paint decides which ones really moved.
+      for i = 1, (self.shown or 0) do
+        local b = self.pool and self.pool[i]
+        if b then
+          ns.UpdateItemButton(b); self:ApplyToButton(b)
+        end
       end
     end
     if ns.Recent and ns.Recent.Refresh then ns.Recent:Refresh() end
@@ -2383,7 +2422,7 @@ function Bags:BagLabel(i)
     fs:SetJustifyH("LEFT")
     self.bagLabels[i] = fs
   end
-  fs:SetFont(self.fontPath or ns.Fonts:Current(), ns.HeadSize(FONT - 4), ns.OutlineFlags())
+  ns.FontOnce(fs, self.fontPath or ns.Fonts:Current(), ns.HeadSize(FONT - 4), ns.OutlineFlags())
   return fs
 end
 
@@ -2397,7 +2436,7 @@ function Bags:BagOrdLabel(i)
     fs:SetJustifyH("RIGHT")
     self.ordLabels[i] = fs
   end
-  fs:SetFont(self.fontPath or ns.Fonts:Current(), ns.HeadSize(FONT - 4), ns.OutlineFlags())
+  ns.FontOnce(fs, self.fontPath or ns.Fonts:Current(), ns.HeadSize(FONT - 4), ns.OutlineFlags())
   return fs
 end
 
@@ -2832,8 +2871,8 @@ function Bags:ArmTransfer(force)
   local n, room = 0, nil
   if live and typed then
     -- The number waits for the typing to stop, and a walk already paid for this query is not paid
-    -- again. Counting walks every slot and rebuilds a meta apiece (measured ~6 ms a pass); so a query
-    -- still being typed shows the last settled count and the walk runs a quarter second after the
+    -- again. Counting walks every slot and rebuilds a meta apiece, which is the expensive half of a query; so
+    -- a query still being typed shows the last settled count and the walk runs a quarter second after the
     -- keystrokes stop (the timer the search box armed). Past that, the answer is kept under the query
     -- it was walked for and a layout that follows reuses it -- the count for one query does not change
     -- unless the bags do, and every container event drops the record (the bank's watcher) -- so a
@@ -3473,11 +3512,18 @@ function Bags:LayoutCats(place, park, size, gap, step, cols, light)
         -- still. One point under the body font, against the caption's four under it, makes the band the first
         -- word the eye takes on the page, and the steel holds it apart from the sand below while the accent is
         -- left to the hover and the active state.
-        glabel:SetFont(self.fontPath or ns.Fonts:Current(), ns.HeadSize(FONT - 1), ns.OutlineFlags())
+        ns.FontOnce(glabel, self.fontPath or ns.Fonts:Current(), ns.HeadSize(FONT - 1), ns.OutlineFlags())
         glabel:SetTextColor(ns.HeadingInk("band"))
         fitLabel(glabel, Cats:GroupName(band.key), gridW - labelX, true)
-        glabel:ClearAllPoints()
-        ns.SnapPoint(glabel, "TOPLEFT", self.content, "TOPLEFT", labelX, -textY)
+        -- Re-anchor only when the place moved: clearing and re-pointing a font string at the same
+        -- fractional target lets the engine land it on a different physical pixel, which read as the
+        -- group name stepping one pixel sideways on a pass where only an item changed. Cells have been
+        -- guarded the same way for the same reason.
+        if glabel.wpeX ~= labelX or glabel.wpeY ~= -textY then
+          glabel:ClearAllPoints()
+          ns.SnapPoint(glabel, "TOPLEFT", self.content, "TOPLEFT", labelX, -textY)
+          glabel.wpeX, glabel.wpeY = labelX, -textY
+        end
         glabel:Show()
         gcaret:ClearAllPoints()
         ns.SnapPoint(gcaret, "RIGHT", glabel, "LEFT", -4, 0)
@@ -3513,11 +3559,14 @@ function Bags:LayoutCats(place, park, size, gap, step, cols, light)
     local name = b.name
     local n = isEmpty and emptyTiles or #b.slots
     local label = self:CatLabel(si)
-    -- Set as a file every layout so a font change reaches the caption. The sand, one step under the band and
-    -- in the name's own case: a caption names the contents, so it takes the content ink while the band above
-    -- it takes the structure one, and the theme's accent is never a heading. HeadingInk still holds the hue
-    -- off the item palette, though neither of these inks lands near it.
-    label:SetFont(self.fontPath or ns.Fonts:Current(), ns.HeadSize(FONT - 4), ns.OutlineFlags())
+    -- Set as a file every layout so a font change reaches the caption -- but only when the face really moved:
+    -- the same font written again is a glyph re-layout, and at a ui scale that is not whole pixels per point
+    -- that is what stepped the name a pixel sideways on a pass that only changed which item sits in a cell
+    -- (see ns.FontOnce). The sand, one step under the band and in the name's own case: a caption names the
+    -- contents, so it takes the content ink while the band above it takes the structure one, and the theme's
+    -- accent is never a heading. HeadingInk still holds the hue off the item palette, though neither of these
+    -- inks lands near it.
+    ns.FontOnce(label, self.fontPath or ns.Fonts:Current(), ns.HeadSize(FONT - 4), ns.OutlineFlags())
     label:SetTextColor(ns.HeadingInk("ink"))
     -- No tally beside a caption any more. The cells under it already say how many things there are, and a
     -- parenthesised number set in the caption's own ink read as a second heading on every section. The
@@ -3553,8 +3602,14 @@ function Bags:LayoutCats(place, park, size, gap, step, cols, light)
     end
     local room = beside and (sw - capX + math.floor(GUTX / 2)) or (gridW - sx - capX)
     local truncated = fitLabel(label, name, room, true)
-    label:ClearAllPoints()
-    ns.SnapPoint(label, "TOPLEFT", self.content, "TOPLEFT", sx + capX, -sy)
+    -- The same guard the group name wears: a caption whose place did not move is not re-pointed, so a
+    -- pass that only changed which item sits in a cell cannot step the name one pixel sideways.
+    local lx, ly = sx + capX, -sy
+    if label.wpeX ~= lx or label.wpeY ~= ly then
+      label:ClearAllPoints()
+      ns.SnapPoint(label, "TOPLEFT", self.content, "TOPLEFT", lx, ly)
+      label.wpeX, label.wpeY = lx, ly
+    end
     label:Show()
     local head = self:CatHeader(si)
     head.wpeId, head.wpeLabel = id, label
@@ -3760,12 +3815,46 @@ function Bags:Resize(contentH)
   local band = (self.curH or 0) > 0 and (CUR_SEAM + self.curH) or 0
   local gridH = math.max(1, contentH - band)
   local top, foot = self:TopOffset(), FOOTER
-  local h = ns.CapHeight(self.frame, top + gridH + band + foot)
-  local viewH = math.min(gridH, math.max(1, h - top - band - foot))
+  -- The height of the window and the height of the content were rounded to the pixel grid apart from one
+  -- another: the frame was sized from their sum, the content from the grid, and the two roundings can land a
+  -- pixel apart. On a bottom anchor that stray pixel shows up under the grid, so the sections hanging off the
+  -- content's bottom step it while the window's own edge stands still -- reported as the category names
+  -- stepping up a pixel and back when a group is folded. Built from parts rounded here, the room under the grid
+  -- is the same whole number of pixels in every state, whatever the content's height happens to be.
+  local unit = ns.PixelUnit and self.frame and ns.PixelUnit(self.frame)
+  if not (unit and unit > 0) then unit = nil end
+  -- A length on that grid. Without one -- no frame standing behind ns.PixelUnit -- every length comes
+  -- back as it was handed in, which is what the window did before this pass existed.
+  local function onGrid(v)
+    if not unit then return v end
+    return math.floor(v / unit + 0.5) * unit
+  end
+  local chrome = onGrid(top + band + foot)
+  local contentPx = onGrid(gridH)
+  local h = chrome + contentPx
+  local viewH = gridH
+  -- The cap still bites, but only when it really takes a whole pixel away: a share of the screen that comes up
+  -- a fraction short of the block is not worth a scroll bar, and the window keeps the pixel it needs.
+  local cap = ns.CapHeight(self.frame, h)
+  if cap < h then
+    local room = onGrid(math.max(1, cap - chrome))
+    if contentPx - room >= (unit or 1) then
+      viewH, h = room, chrome + room
+    end
+  end
   self.viewH = viewH
   ns.ScrollLayout(self.frame, self.content, PAD, -top, gw, viewH, gridH,
     (self.pxSize or self.iconSize or 32) + (self.pxGap or self.gap or 4))
-  ns.SnapSize(self.frame, PAD * 2 + gw, top + viewH + band + foot)
+  -- A size the window already wears is not set again, for the same reason its rectangle is not re-placed
+  -- (see ns.ScrollLayout and ns.PlaceRect): a resize makes the client resolve every anchor under the window,
+  -- and on the two right-hand corners the left edge -- where every caption and every cell starts -- is derived
+  -- from that resolve. The signature is over the numbers the size is worked out from, so a pass that changed
+  -- neither skips the call and a pass that changed anything still takes it.
+  local sizeSig = ("%.4f|%.4f"):format(PAD * 2 + gw, h)
+  if self.frame.wpeSizeSig ~= sizeSig then
+    self.frame.wpeSizeSig = sizeSig
+    ns.SnapSize(self.frame, PAD * 2 + gw, h)
+  end
   -- The plate is the extra surface the items stand on, over the window's own background, and it runs
   -- the whole window: header, grid and footer are covered alike, and only a skin's own header band is
   -- left alone (Theme:FitPlate). A plate that stopped at the grid would leave the window's background
@@ -4092,25 +4181,81 @@ function Bags:SelectChar(key)
   if wasSnap and not self.snap and ns.ClearItemPaint then ns.ClearItemPaint() end
   self:UpdateCharTag()
   if self.frame and self.frame:IsShown() then self:Layout(true) end
+  -- Coming back from a saved box, the row was hidden through the whole visit (Cur:Apply answers a snapshot by
+  -- hiding it, never by repainting), so a count or a pin that moved in the meantime waited for a pass. The
+  -- layout above has just seated the row again from the rows in hand; this asks for the read that keeps them
+  -- true, and is a no-op on the way into a snapshot.
+  if ns.Cur and ns.Cur.Apply then ns.Cur:Apply() end
+end
+
+-- Whether the house is up. The frame is the truth: the client's own player interaction manager loads
+-- Blizzard_AuctionHouseUI and shows it before it hands PLAYER_INTERACTION_MANAGER_FRAME_SHOW to any addon
+-- (FrameXML registers that event at login, so its handler runs first), which means a paint made from that
+-- same event already sees the house. The flag is only the second word: the UI is load-on-demand, so the
+-- frame does not exist until the manager loads it, and a client that skipped the load (a trial account is
+-- refused the house) still has an answer. Read from one place, the paint and the edges agree on the screen.
+local auctionOpen = false
+local function auctionUp()
+  local f = AuctionHouseFrame
+  if f and f.IsShown then return f:IsShown() and true or false end
+  return auctionOpen and true or false
 end
 
 -- What the interaction rules answer from, in one cheap line: which window is up, and whether the merchant
 -- in it is buying. The answers are all that turns the red "cannot wear / cannot hand over" ring on, and they
 -- cannot have changed between two opens of the same, unchanged context.
 local function interactionSig()
-  local V, K = ns.Vendor, ns.Bank
+  local V = ns.Vendor
+  -- The bank is not in this line: it has its own edges (OnBankOpened, OnBankClosed and the mode switch)
+  -- and they redraw through RefreshBagDim themselves. Carrying bankerOpen here made the next open see a
+  -- changed signature and run the full pass a second time, which is the cost that followed every bank.
   return table.concat({
     tostring(V and V.IsOpen and V:IsOpen() and true or false),
     tostring(V and V.CanBuy and V.IsOpen and V:IsOpen() and V:CanBuy() and true or false),
-    tostring(K and K.bankerOpen and true or false),
-    tostring(K and K.mode or ""),
     tostring(MailFrame and MailFrame.IsShown and MailFrame:IsShown() and true or false),
     tostring(AuctionHouseFrame and AuctionHouseFrame.IsShown and AuctionHouseFrame:IsShown() and true or false),
     tostring(TradeFrame and TradeFrame.IsShown and TradeFrame:IsShown() and true or false),
   }, "|")
 end
 
-function Bags:VendorState()
+-- The client's own item context -- the socket, the scrapper, the upgrade window -- is the one rule that is
+-- neither an addon window nor a flag: it is asked. One probe on one cell answers it for the whole pool, so
+-- the question costs the same wherever it is put. 0 is "no context is open" (every cell answers false, and
+-- so does a client that does not have the util), 1 and 2 are the two live answers. The number is the coarse
+-- half only: which cell is refused is still the per-cell question the paint asks.
+local ctxProbe
+do
+  local R = ItemButtonUtil and ItemButtonUtil.ItemContextMatchResult
+  if ItemButtonUtil and ItemButtonUtil.GetItemContextMatchResultForItem and R and ItemLocation then
+    local MATCH, MISMATCH = R.Match, R.Mismatch
+    ctxProbe = function()
+      local b = ns.Bags and ns.Bags.pool and ns.Bags.pool[1]
+      if not (b and b.wpeBagID and b.GetID) then return 0 end
+      local loc = ItemLocation:CreateFromBagAndSlot(b.wpeBagID, b:GetID())
+      if not (loc and loc:IsValid()) then return 0 end
+      local ok, res = pcall(ItemButtonUtil.GetItemContextMatchResultForItem, loc)
+      if not ok then return 0 end
+      if res == MISMATCH then return 2 end
+      if res == MATCH then return 1 end
+      return 0
+    end
+  end
+end
+ns.CtxProbe = ctxProbe
+
+-- The open context's own name, as the client reports it: what makes one context different from another.
+-- Two visits to the same gem socket are the same answer only while the identity and the cell below agree.
+ns.CtxKey = (ItemButtonUtil and ItemButtonUtil.GetItemContext) and function()
+  local ok, c = pcall(ItemButtonUtil.GetItemContext)
+  if not ok then return 0 end
+  return c or 0
+end or nil
+
+function Bags:VendorState(kind)
+  -- The guild vault keeps no flag of its own on the client side: its window is the truth, and it is already
+  -- up by the time the bags are opened beside it (see ns.SyncGuildDim). Read here, once per pass, so the
+  -- paint that follows draws the grey in the pass the visit already costs instead of a second one after it.
+  if ns.SyncGuildDim then ns.SyncGuildDim() end
   if self.pool then
     for _, x in ipairs(self.pool) do ns.LockClicks(x) end
   end
@@ -4142,11 +4287,19 @@ function Bags:VendorState()
   -- hundred cells of reads for an answer already on them. Only a context that actually changed is asked again;
   -- the real edges (the merchant opening or closing, the bank, the mail) still come through here and still
   -- redraw.
+  --
+  -- Which way is the caller's word: the merchant's own close passes "vendorClosed" (see Features/Vendor.lua),
+  -- since a stall going away can only take its refusal with it. Everything else here is an open or a pass and
+  -- keeps the full one.
   local sig = interactionSig()
   if sig ~= self.vendorSig then
     self.vendorSig = sig
-    if ns.RefreshBagDim then ns.RefreshBagDim() end
+    if ns.RefreshBagDim then ns.RefreshBagDim(kind) end
   end
+  -- What the cells are about to be painted with, as far as the house is concerned: the pass that follows this
+  -- one paints them here, and the auction edge compares this against the frame so a paint that already drew
+  -- the house's grey is not undone and redone by the event that announced the house.
+  self.houseAt = auctionUp()
   self:FitHeader()
 end
 
@@ -4157,16 +4310,36 @@ end
 -- Guarded for the pre-login window where the bags exist but Vendor has not loaded. Cheap: it is the same
 -- per-slot container read the sell run already does, no tooltip scan, in keeping with the no-scan rule,
 -- and it only runs at all while a merchant is up.
-function Bags:RefreshSellCoin()
+-- The sell coin answers one bit: a merchant who buys, and something in the bags he would take. Both halves are
+-- cheap to ask about and expensive to answer -- V:Scan sweeps every slot of every bag with two client reads a
+-- piece -- and one open paid that sweep three times: the layout's own VendorState, UpdateMeta under it, and the
+-- merchant edge that brought the window up. All three asked about the same bags under the same merchant, so
+-- none of them could have got a different answer.
+--
+-- The key is what the answer is made of: the bag generation, which Core raises on every bag event in the
+-- player's own containers, and the merchant's own two facts -- open, and how many wares stand on the shelf.
+-- A second ask under the same key is four compares. What rides on a bag but not on a bag event -- a vendor rule
+-- in the settings, a mark or a lock the player set -- asks with force, and the options page and sellRepaint
+-- both do (see Features/Vendor.lua and Features/OptionsPages.lua).
+Bags.bagGen = 0
+
+function Bags:RefreshSellCoin(force)
   local b = self.sellBtn
   if not b then return end
-  local ready = false
   local V = ns.Vendor
-  if V and V.Scan and V.IsOpen and V:IsOpen() and V.CanBuy and V:CanBuy() then
-    local list = V:Scan()
-    ready = list and #list > 0 or false
+  local open = (V and V.IsOpen and V:IsOpen()) and true or false
+  local numb = (open and GetMerchantNumItems and tonumber(GetMerchantNumItems())) or 0
+  if force or self.sellGen ~= Bags.bagGen or self.sellOpen ~= open or self.sellNumb ~= numb then
+    local ready = false
+    if open and V.CanBuy and V.Scan and V:CanBuy() then
+      local list = V:Scan()
+      ready = list and #list > 0 or false
+    end
+    self.sellGen, self.sellOpen, self.sellNumb = Bags.bagGen, open, numb
+    b.wpeSellReady = ready
   end
-  b.wpeSellReady = ready
+  -- The paint is not the sweep: it is one button, it carries the hover and the theme as well as the coin, and
+  -- a theme change reaches it here without touching the bags. Only the scan is worth sparing.
   b:Repaint()
 end
 
@@ -4199,9 +4372,8 @@ end
 -- piece the house has no answer for stays lit, because the bound flag is not the house's rule — quest
 -- items, soulbound pieces and materials are all decided by that call, and a guess only greys the wrong
 -- cells.
-local auctionOpen = false
 function ns.AuctionBlocked(b)
-  if not auctionOpen then return false end
+  if not auctionUp() then return false end
   if not (b and b.wpeBagID and b.GetID) then return false end
   local info = C_Container.GetContainerItemInfo(b.wpeBagID, b:GetID())
   if not info then return false end
@@ -4218,12 +4390,49 @@ end
 
 -- Flip the auction dim on and off with the house, and re-dim the open bags at each edge so the grey
 -- appears the moment the window is up and clears when it closes. Mirrors the merchant path.
+--
+-- PLAYER_INTERACTION_MANAGER_FRAME_SHOW/HIDE is the signal Blizzard's own UI moved to in 10.0: the
+-- interaction manager loads and shows the frame from it. It is what the guild bank and the mail in this file
+-- already watch, and it is the edge the close needs: a closing house can reach the client's own close inside
+-- the frame's OnHide, while the frame is still up, and a blocked answer re-read at that moment still says
+-- "refused". The interaction hide runs after the manager has hidden the frame, so it is the one that
+-- settles the cells. AUCTION_HOUSE_SHOW/CLOSED stays as the second word, since it is the legacy signal and
+-- the modern UI no longer listens to it.
 do
   local ev = CreateFrame("Frame")
   ev:RegisterEvent("AUCTION_HOUSE_SHOW")
   ev:RegisterEvent("AUCTION_HOUSE_CLOSED")
-  ev:SetScript("OnEvent", function(_, event)
-    auctionOpen = (event == "AUCTION_HOUSE_SHOW")
+  local IT = Enum and Enum.PlayerInteractionType
+  local AUCTION = IT and IT.Auctioneer
+  if AUCTION then
+    ev:RegisterEvent("PLAYER_INTERACTION_MANAGER_FRAME_SHOW")
+    ev:RegisterEvent("PLAYER_INTERACTION_MANAGER_FRAME_HIDE")
+  end
+  ev:SetScript("OnEvent", function(_, event, kind)
+    local up
+    if event == "AUCTION_HOUSE_SHOW" then
+      up = true
+    elseif event == "AUCTION_HOUSE_CLOSED" then
+      up = false
+    elseif AUCTION and kind == AUCTION then
+      up = (event == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW")
+    end
+    if up == nil then return end
+    auctionOpen = up
+    if not up then
+      -- A closing house can only take a reason away: a piece it refused is listable nowhere else, and no
+      -- piece becomes refused by a window going away. That is the bank's own case (see ns.RefreshBagDim), so
+      -- the cells keep the answer they have and only the grey ones are asked again -- a cold open that
+      -- painted the house's grey and then lost it paid a whole second pass for nothing. The edge is cheap
+      -- to repeat: a close that lands while the frame is still up clears nothing, and the interaction hide
+      -- that follows clears it.
+      if ns.RefreshBagDim then ns.RefreshBagDim("houseClosed") end
+      return
+    end
+    -- A pass that painted with the house already up has nothing left to say. The frame is what that paint
+    -- read (auctionUp), so it is what the edge compares -- an auto open at the house paints in the same
+    -- frame the window comes up in, and the event lands after it.
+    if ns.Bags and ns.Bags.houseAt == auctionUp() then return end
     if ns.RefreshBagDim then ns.RefreshBagDim() end
   end)
 end
@@ -4250,8 +4459,31 @@ end
 do
   if ItemButtonUtil and ItemButtonUtil.RegisterCallback and ItemButtonUtil.Event then
     local owner = {}
+    -- One cheap probe for the whole event: with no context open the client answers DoesNotApply for any
+    -- location, so one cell is enough to know that every answer is false. That is the bank close (and any
+    -- other window going away), and there only the cells that were blocked can change -- no need to ask
+    -- about all four hundred. A context that just opened answers Match or Mismatch and takes the full pass.
+    local function noContext()
+      if not (ItemButtonUtil and ItemButtonUtil.GetItemContextMatchResultForItem
+              and ItemButtonUtil.ItemContextMatchResult and ItemLocation) then return false end
+      local b = ns.Bags and ns.Bags.pool and ns.Bags.pool[1]
+      if not (b and b.wpeBagID and b.GetID) then return false end
+      local loc = ItemLocation:CreateFromBagAndSlot(b.wpeBagID, b:GetID())
+      if not (loc and loc:IsValid()) then return false end
+      local ok, res = pcall(ItemButtonUtil.GetItemContextMatchResultForItem, loc)
+      if not ok then return false end
+      -- Anything that is not the two live answers means no context is open. The name of the third one has
+      -- changed between builds, and a context that IS open always answers Match or Mismatch.
+      local R = ItemButtonUtil.ItemContextMatchResult
+      return res ~= R.Match and res ~= R.Mismatch
+    end
     ItemButtonUtil.RegisterCallback(ItemButtonUtil.Event.ItemContextChanged, function()
-      if ns.RefreshBagDim then ns.RefreshBagDim() end
+      if not ns.RefreshBagDim then return end
+      if noContext() then
+        ns.RefreshBagDim("bankClosed")
+      else
+        ns.RefreshBagDim()
+      end
     end, owner)
   end
 end
@@ -4279,41 +4511,202 @@ function ns.GuildDepositBlocked(b)
   return false
 end
 
+-- Whether the client has an item context open at all -- a gem socket, the scrapper, the upgrade window.
+-- Asked as an identity, not as a cell's answer: the probe below says what one cell thinks, and a cell that
+-- is not the subject of the context answers "does not apply" whether the context is open or not, so it
+-- cannot tell "nothing is open" from "this cell is not the one". The client's own HasItemContext is the
+-- question asked properly, and GetItemContext is only the fallback for a build that has one without the
+-- other (it answers nil when no context is open).
+local ctxOpen
+do
+  local U = ItemButtonUtil
+  if U and U.HasItemContext then
+    ctxOpen = function()
+      local ok, has = pcall(U.HasItemContext)
+      if not ok then return false end
+      if has ~= nil then return has and true or false end
+      if not U.GetItemContext then return false end
+      local ok2, c = pcall(U.GetItemContext)
+      return ok2 and c ~= nil and c ~= 0
+    end
+  elseif U and U.GetItemContext then
+    ctxOpen = function()
+      local ok, c = pcall(U.GetItemContext)
+      return ok and c ~= nil and c ~= 0
+    end
+  end
+end
+ns.CtxOpen = ctxOpen
+
+-- The one kind of context whose answer a pass may trust: the depositing ones. A slot is refused by them
+-- for what the item is (bound, unique, a tab that will not take it), never for something the window holds,
+-- so the same identity twice is the same answer for every cell -- which is exactly what makes the vault
+-- greys stay put while its window is up. Every other context answers about a subject that can move under
+-- the same name (the enchant being cast, the gem being socketed), and those keep the full pass.
+local ctxStill
+do
+  local U = ItemButtonUtil
+  if U and U.GetItemContext and U.ItemContextEnum then
+    local E = U.ItemContextEnum
+    local STILL = {}
+    if E.BankDepositing ~= nil then STILL[E.BankDepositing] = true end
+    if E.GuildBankDepositing ~= nil then STILL[E.GuildBankDepositing] = true end
+    if next(STILL) then
+      ctxStill = function()
+        local ok, c = pcall(U.GetItemContext)
+        return ok and c ~= nil and STILL[c] == true
+      end
+    end
+  end
+end
+ns.CtxStill = ctxStill
+
+-- What GuildDepositBlocked reads, for the edges that have to know whether the pass already drew the vault.
+function ns.GuildDimUp()
+  return guildOpen
+end
+
+-- Owns the vault's flag. One place sets it, so an edge repeated by the client's own event costs nothing
+-- (a flag that did not move is not an edge), and so the pass that opens the bags beside the vault can be
+-- handed the answer before it paints: the callers that know a window is coming raise the flag first, and
+-- the open then draws the grey in its own pass instead of paying a second one for it.
+--
+-- The bags already on screen are another matter: nothing is about to paint for them, so the edge paints.
+function ns.SetGuildDim(up)
+  up = up ~= false
+  if up == guildOpen then return false end
+  guildOpen = up
+  -- A reason that was not there a moment ago (or one that just went away): the cells' blocked answers are
+  -- held under a generation, and without this the next paint would find every answer current.
+  if ns.BumpBlocked then ns.BumpBlocked() end
+  local B = ns.Bags
+  if B and B.frame and B.frame:IsShown() and not B.inPass and ns.RefreshBagDim then
+    -- The window was up before the bags came to it: paint now. The close is the cheap edge (only the cells
+    -- the vault refused are asked again).
+    if up then ns.RefreshBagDim() else ns.RefreshBagDim("guildClosed") end
+  end
+  return true
+end
+
+-- The guild vault's own window is the truth for its rule. Blizzard_GuildBankUI shows the frame before it
+-- tells any addon the visit happened, so the pass that opens the bags beside it already sees the vault up --
+-- whatever order the two announcements arrive in, and whichever of them comes first. The flag only ever
+-- rises here: an open the client announced before its window was on screen is answered by the flag the edge
+-- set, and the close is the events' own word (both of them watched below).
+function ns.SyncGuildDim()
+  if guildOpen then return end
+  local f = _G.GuildBankFrame
+  if not (f and f.IsShown and f:IsShown()) then return end
+  ns.SetGuildDim(true)
+end
+
 -- Flip the guild dim with the guild bank window and re-dim the open bags at each edge, the same shape as
--- the auction and merchant paths. The interaction manager names the frame, so GuildBanker is the one to
--- watch and nothing else on this frame concerns the bags.
+-- the auction and merchant paths.
+--
+-- Two words for one visit, and both are watched. The interaction manager names the frame, and it is what the
+-- modern UI moved to: Blizzard_GuildBankUI registers Enum.PlayerInteractionType.GuildBanker with it, and the
+-- mail registers MailInfo. Forever is a mainline-family client on the 12.1 engine (1.60 interface) with that
+-- same manager, but it announces its guild bank on GUILDBANKFRAME_OPENED -- the signal Core's own auto open
+-- answers there. A flag only acts when it really moves, so one visit announced twice costs one pass, and a
+-- client that sends only one of the two still gets its dim.
+--
+-- The two windows do not take the same pair. The guild vault greys on the way in (its rule is live from the
+-- moment it is up) and can only clear on the way out. The mail greys nothing on the way in: MailBlocked needs
+-- the Send tab, and the frame always shows itself on the Inbox tab (MailFrame_Show calls MailFrameTab_OnClick
+-- with tab 1, which clears the send flag), so a pass at that moment would repaint every cell for an answer
+-- that cannot have changed. Its close is a reason going away, which is the cheap edge -- and it lands here
+-- before Core's handler closes the bags, so without it the old full pass repainted a window that was about to
+-- disappear.
+local function guildEdge(open)
+  ns.SetGuildDim(open)
+end
+
+local function mailEdge(open)
+  if open == mailOpen then return end
+  mailOpen = open
+  -- The close is the edge (see above). The show is none: the window opens on the Inbox, where nothing can be
+  -- refused, and MailFrame_Show forces that tab itself before any paint of ours can run.
+  if not open and ns.RefreshBagDim then ns.RefreshBagDim("mailClosed") end
+end
+
 do
   local ev = CreateFrame("Frame")
   ev:RegisterEvent("PLAYER_INTERACTION_MANAGER_FRAME_SHOW")
   ev:RegisterEvent("PLAYER_INTERACTION_MANAGER_FRAME_HIDE")
+  -- The Forever client's own guild bank announcement. Registered on every client: an event a client never
+  -- sends costs nothing, and the flags above make a second word for one visit free.
+  pcall(ev.RegisterEvent, ev, "GUILDBANKFRAME_OPENED")
+  pcall(ev.RegisterEvent, ev, "GUILDBANKFRAME_CLOSED")
   local GUILD = Enum and Enum.PlayerInteractionType and Enum.PlayerInteractionType.GuildBanker
   local MAIL = Enum and Enum.PlayerInteractionType and Enum.PlayerInteractionType.MailInfo
   ev:SetScript("OnEvent", function(_, event, kind)
+    if event == "GUILDBANKFRAME_OPENED" then guildEdge(true); return end
+    if event == "GUILDBANKFRAME_CLOSED" then guildEdge(false); return end
     local show = (event == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW")
     if kind == GUILD then
-      guildOpen = show
+      guildEdge(show)
     elseif kind == MAIL then
-      mailOpen = show
-    else
-      return
+      mailEdge(show)
     end
-    if ns.RefreshBagDim then ns.RefreshBagDim() end
   end)
 end
 
 -- Mail takes two signals, not one: the mail window has to be up and the Send tab, not the inbox, has to
--- be the one showing. The interaction manager gives the first; SetSendMailShowing gives the second and
--- fires on every tab switch. The rule for what cannot be sent is its own too — a bound item cannot go in
--- the post, except one bound to the account, which can still reach your own alts, so that one stays lit.
+-- be the one showing. The interaction manager gives the first; SetSendMailShowing gives the second. The rule
+-- for what cannot be sent is its own too — a bound item cannot go in the post, except one bound to the
+-- account, which can still reach your own alts, so that one stays lit.
+--
+-- Hooked rather than read live, because the value is what decides and the frame keeps no reader for it. The
+-- hook fires more often than the tab changes: MailFrame_Show clears it on every open (it forces tab 1) and
+-- MailMixin:OnHide clears it on every close. A value that did not move is not an edge, and the pass it used
+-- to buy was the full one over every cell -- two of those per visit, for a picture that had not changed.
 local mailSend = false
 do
   if type(SetSendMailShowing) == "function" then
     hooksecurefunc("SetSendMailShowing", function(state)
-      mailSend = state and true or false
-      if ns.RefreshBagDim then ns.RefreshBagDim() end
+      local now = state and true or false
+      if now == mailSend then return end
+      mailSend = now
+      if not ns.RefreshBagDim then return end
+      -- The Send tab takes the reason in (a full pass), the Inbox takes it away: only the cells it greyed
+      -- were greyed, so only those are asked again.
+      if now then ns.RefreshBagDim() else ns.RefreshBagDim("mailClosed") end
     end)
   end
 end
+
+-- Everything the blocked chain answers from, in one cheap line. Every entry is a read -- no cell is asked
+-- and nothing is drawn -- and every entry is a rule that can actually grey a cell, never a flag that merely
+-- rides with one: the post's window greys nothing until the Send tab is up (MailBlocked asks both), so the
+-- window arriving on its own is not a change any cell can see, and taking the raw flags here is what let an
+-- edge paint a picture it had not changed. Two passes that leave this line the same leave every cell's
+-- answer the same too, which is what lets an edge with nothing new to say keep its hands off the pool (see
+-- the gate in ns.RefreshBagDim).
+local function dimSig(ctx)
+  local V = ns.Vendor
+  local B = ns.Bank
+  return table.concat({
+    -- 1 the merchant: only a buying one greys (VendorBlocked follows CanBuy, not IsOpen)
+    tostring(V and V.IsOpen and V:IsOpen() and V.CanBuy and V:CanBuy() and true or false),
+    -- 2 the house: the frame is the truth, not the event (see auctionUp)
+    tostring(auctionUp()),
+    -- 3, 4, 5 the banker: its window, the tab it is on, and the bank type that refuses
+    tostring(B and B.bankerOpen or false),
+    tostring(B and B.mode or ""),
+    tostring(B and B.depositType or ""),
+    -- 6 the vault: its rule is live from the moment its window is up
+    tostring(guildOpen),
+    -- 7 the post: the Send tab as well as the window, since the Inbox refuses nothing
+    tostring(mailOpen and mailSend),
+    -- 8 the client's context as an identity, 9 as the answer one cell gives it. The depositing contexts are
+    -- named 0: while one is up the windows in fields 3 to 6 are what grey the cells, and the identity itself
+    -- decides nothing -- taking it would move the line on every open, since the stamp is taken before the
+    -- client raises the context.
+    tostring(ns.CtxStill and ns.CtxStill() and 0 or (ns.CtxKey and ns.CtxKey() or 0)),
+    tostring(ctx or 0),
+  }, "#")
+end
+ns.DimSig = dimSig
 
 function ns.MailBlocked(b)
   if not (mailOpen and mailSend) then return false end
@@ -4347,6 +4740,17 @@ function ns.VendorBlocked(b)
   return info.hasNoValue and true or false
 end
 
+-- Whether any of the addon's own interaction windows is open. The five blocked checks below each name one,
+-- and a pass over four hundred cells paid all five calls per cell even with every window shut. The client's
+-- own context (a socket, the scrapper, an upgrade) is not named here: it is asked per cell, since only that
+-- call knows which cell it greys.
+function ns.AddonBlockCtx()
+  if ns.Bank and ns.Bank.depositType then return true end
+  if auctionUp() or guildOpen or (mailOpen and mailSend) then return true end
+  if ns.Vendor and ns.Vendor.CanBuy and ns.Vendor:CanBuy() then return true end
+  return false
+end
+
 function Bags:FitHeader()
   if not (self.frame and self.search) then return end
   self:FlowHeader()
@@ -4369,11 +4773,17 @@ function Bags:FitHeader()
       self.curBtn:ClearAllPoints()
       ns.SnapPoint(self.curBtn, "LEFT", left, "RIGHT", 4, 0)
     end
-    self.slotText:ClearAllPoints()
-    if showCur and self.curBtn then
-      ns.SnapPoint(self.slotText, "LEFT", self.curBtn, "RIGHT", 10, 0)
-    else
-      ns.SnapPoint(self.slotText, "LEFT", left, "RIGHT", 10, 0)
+    local slotAnchor = (showCur and self.curBtn) or left
+    -- Pointed only when its anchor changed: re-pointing an unchanged font string at a fractional edge is
+    -- what let the slot count step a pixel sideways on a header pass that only refreshed the number.
+    if self.slotText.wpeAnchor ~= slotAnchor then
+      self.slotText:ClearAllPoints()
+      if showCur and self.curBtn then
+        ns.SnapPoint(self.slotText, "LEFT", self.curBtn, "RIGHT", 10, 0)
+      else
+        ns.SnapPoint(self.slotText, "LEFT", left, "RIGHT", 10, 0)
+      end
+      self.slotText.wpeAnchor = slotAnchor
     end
   end
   if self.slotText and self.charTag then
@@ -4390,7 +4800,9 @@ function Bags:FitHeader()
     self.slotText:SetShown(show)
   end
   if self.title and self.money then
-    self.title:SetText(ns.TITLE)
+    -- Written only when it really differs: the same string written again is a glyph re-layout, which on a
+    -- ui scale that is not whole pixels per point can step the title a pixel (see ns.FontOnce).
+    if self.title:GetText() ~= ns.TITLE then self.title:SetText(ns.TITLE) end
     local tw = math.ceil(self.title:GetStringWidth())
     local room = w - PAD * 2 - math.ceil(self.money:GetStringWidth()) - 12
     local show = tw <= 0 or room >= tw
@@ -4404,7 +4816,10 @@ function Bags:UpdateMeta()
   self.money:SetText(self:FormatMoney())
   self:UpdateBagBar()
   if self.slotText then
-    self.slotText:SetText((ns.L["Slots %d/%d"]):format(used, total))
+    local text = (ns.L["Slots %d/%d"]):format(used, total)
+    -- Written only when the count really changed: a SetText on the same string still lays the glyphs out
+    -- again, and that re-layout could step the caption a pixel on a pass that changed nothing visible.
+    if self.slotText:GetText() ~= text then self.slotText:SetText(text) end
   end
 
   local frac = total > 0 and used / total or 0
@@ -5658,6 +6073,69 @@ function Bags:ApplySearch()
   self:ArmTransfer()
 end
 
+-- The bank can only take blocks away: a piece it refused before is fine once it is shut, and no piece
+-- becomes refused by closing a window. So the edge that ends the bank does not ask the client about every
+-- cell -- it keeps the answer each cell already has and only re-asks the few that were actually blocked.
+-- The rest get the new generation and their old answer, which is what saves the four-hundred-cell pass on
+-- the open that follows: ApplyToButton finds the stamp current and asks nothing.
+function Bags:ClearBlocks(repaint)
+  -- No ns.BumpBlocked here. The generation is what ApplySearchToButton keys its "already painted" stamp on,
+  -- so moving it made the next open repaint all four hundred cells for a picture that had not changed. The
+  -- edge is carried on the cells instead: the untouched ones get the current stamps and keep their look.
+  self.armQ = nil
+  local g = ns.BlockGen
+  local function one(b)
+    if b.wpeBlocked then
+      -- The only cells whose look can change here: the window that refused them is gone. The whole chain is
+      -- re-asked, not only the client's context -- another window may still be refusing the piece -- and the
+      -- paint is what makes the answer move: ApplyToButton recomputes the blocked answer and hands the cell
+      -- to ApplySearchToButton, which keeps it when the answer came back the same.
+      --
+      -- Painted whether or not the window is on screen. A warm open (Bags:Resume) repaints only the cells it
+      -- is handed, so a look left on a hidden cell here is the look the player sees next -- that was the bank
+      -- closed with the bags already away: the flags were cleared and the greys stayed until the next search
+      -- pass drew the cleared answer.
+      b.wpeBlockGen = nil
+      self:ApplyToButton(b)
+    else
+      -- Nothing about this cell changed, only the context edge moved. Keeping the search stamp current is
+      -- what tells the next pass that the picture is already right.
+      b.wpeSearchGen = g
+      b.wpeBlockGen = g
+    end
+  end
+  local p = self:Pool()
+  for j = 1, (self.shown or 0) do
+    local btn = p[j]
+    if btn then one(btn) end
+  end
+  -- The three rows by index, not ipairs over a literal: a row the addon has not built yet is nil, and a nil
+  -- in the middle of a literal ends ipairs there -- one missing row would silently excuse the two after it.
+  local rows = { ns.Fav, ns.Recent, ns.Pocket }
+  for i = 1, 3 do
+    local row = rows[i]
+    if row and row.slots then
+      for _, b in ipairs(row.slots) do
+        if repaint then
+          if b:IsShown() then one(b) end
+        else
+          one(b)
+        end
+      end
+    end
+    if row and row.recSlots then
+      for _, b in pairs(row.recSlots) do one(b) end
+    end
+  end
+  -- The state this edge leaves behind is the state the next VendorState compares against. Without it the
+  -- first open after the bank found vendorSig empty and asked for a full pass, which moved the generation
+  -- past the stamps just written and brought the four-hundred-cell pass back.
+  self.vendorSig = interactionSig()
+  -- The same stamp the layout's tail leaves: after a close the picture on screen is the one this edge
+  -- answered, so an edge that repeats that answer must not ask the cells again.
+  self.dimPainted = ns.DimSig and ns.DimSig() or nil
+end
+
 function Bags:RefreshNewItems()
   if self.snap then return end
   if not (self.frame and self.frame:IsShown() and self.pool) then self.openNew = true; return end
@@ -5707,12 +6185,18 @@ function Bags:ApplyToButton(b, filters, ownFilters)
   local g = ns.BlockGen
   if b.wpeBlockGen ~= g or b.wpeBlockLink ~= b.link or b.wpeBlockBound ~= b.wpeBound then
     b.wpeBlockGen, b.wpeBlockLink, b.wpeBlockBound = g, b.link, b.wpeBound
-    b.wpeBlocked = (ns.DepositBlocked and ns.DepositBlocked(b))
-      or (ns.AuctionBlocked and ns.AuctionBlocked(b))
-      or (ns.ContextBlocked and ns.ContextBlocked(b))
-      or (ns.GuildDepositBlocked and ns.GuildDepositBlocked(b))
-      or (ns.MailBlocked and ns.MailBlocked(b))
-      or (ns.VendorBlocked and ns.VendorBlocked(b))
+    if ns.AddonBlockCtx and not ns.AddonBlockCtx() then
+      -- Every addon window is shut, so five of the six answers are false by their own first line. Only the
+      -- client's context is still asked: it can grey a cell with no addon window up (a socket, a scrapper).
+      b.wpeBlocked = (ns.ContextBlocked and ns.ContextBlocked(b)) and true or false
+    else
+      b.wpeBlocked = (ns.DepositBlocked and ns.DepositBlocked(b))
+        or (ns.AuctionBlocked and ns.AuctionBlocked(b))
+        or (ns.ContextBlocked and ns.ContextBlocked(b))
+        or (ns.GuildDepositBlocked and ns.GuildDepositBlocked(b))
+        or (ns.MailBlocked and ns.MailBlocked(b))
+        or (ns.VendorBlocked and ns.VendorBlocked(b))
+    end
   end
   ns.ApplySearchToButton(b, filters, b.wpeBlocked)
 end

@@ -340,12 +340,12 @@ end
 -- Two clocks, because there are two kinds of work and they cost very different things. The read: a cell nobody
 -- has seen pays a tooltip call, and a full bank is hundreds of them -- the work the client stops a pass for, so
 -- it keeps a slice of one frame's worth by time and not by count (a count that fits one machine starves
--- another). A tenth of a second ran ~100 ms of read per frame and the opening bank read as one ~130 ms hitch
--- followed by two more; 8 ms is the single-digit number the passes that chunk this way aim for. The drawing: a
--- texture set, a count, a ring, a string. Ours, cheap, and never sliced anywhere else -- the bags paint their
--- whole grid in one call, in and out of combat. So a pass that draws runs its whole plan and the window arrives
--- drawn; a bank that filled itself cell by cell read as a stutter. The ceiling below is not a slice but the way
--- out of a plan too big for one frame at all (a snapshot of a thousand slots): past it the pass yields.
+-- another). The slice stays small enough that the read never lands as one hitch followed by more of the same.
+-- The drawing: a texture set, a count, a ring, a string. Ours, cheap, and never sliced anywhere else -- the bags
+-- paint their whole grid in one call, in and out of combat. So a pass that draws runs its whole plan and the
+-- window arrives drawn; a bank that filled itself cell by cell read as a stutter. The ceiling below is not a
+-- slice but the way out of a plan too big for one frame at all (a snapshot of a thousand slots): past it the
+-- pass yields.
 local BUDGET = 0.008
 local FILL_CEILING = 0.5
 local lastEntry = GetTimePreciseSec()
@@ -406,9 +406,14 @@ function ns.PaintVerdicts(links)
     if bags.frame:IsShown() and bags.RepaintLinks then
       painted = painted + (bags:RepaintLinks(links) or 0)
     else
-      -- The cells are not there to repaint, and the link this verdict belongs to is still on them: the
-      -- open drops the links and repaints them (Bags:Resume).
-      bags.openPaint = true
+      -- The cells are not there to repaint, but the links are remembered: the open repaints only the cells
+      -- that hold one of them (Bags:Resume), not the whole pool. A boolean is the wholesale repaint
+      -- repaintItems asks for, and it stays a boolean: a full reset must not be narrowed by a late link.
+      local pending = bags.openPaint
+      if pending ~= true then
+        if type(pending) ~= "table" then pending = {}; bags.openPaint = pending end
+        for link in pairs(links) do pending[link] = true end
+      end
     end
   end
   local bank = ns.Bank
@@ -426,6 +431,9 @@ function ns.PaintVerdicts(links)
   -- to, so it repaints the slots it shows.
   local gb, f = ns.GuildBankSkin, _G.GuildBankFrame
   if gb and gb.PaintSlots and f and f:IsShown() then ns.Guard("guild bank paint", gb.PaintSlots, gb) end
+  -- A cell the repaints above did not reach -- hidden at that moment, or handed a key the verdict's link no
+  -- longer matches -- is corrected by the settle pass, which walks what is on screen and touches only the ring.
+  if ns.RingSettleSoon then ns.RingSettleSoon() end
   return painted
 end
 
@@ -464,6 +472,10 @@ function ns.Toggle(show, automatic)
     if not automatic then ns.autoOpened = nil end
     ns.autoOpenedAtHide = nil
     Bags:RestorePos()
+    -- What this open is about to draw, declared before the window appears: a context edge the client sends
+    -- while the frame is coming up then finds the picture it would paint already claimed, and the full pass
+    -- below paints it once. Without this the two land one after the other and the pool is painted twice.
+    if ns.DimSig then Bags.dimPainted = ns.DimSig(ns.CtxProbe and ns.CtxProbe() or nil) end
     -- Raised while still hidden. A strata change re-sorts the client's render list, and doing it with the
     -- grid already on screen re-sorts every cell for nothing; raising first is free either way.
     ns.Theme:Raise(f)
@@ -1011,6 +1023,9 @@ local function onBagChanged(_, a1)
   -- instead of waiting for the next open.
   if ns.IsPlayerBag(a1) or a1 == ns.reagentBag then
     Bags.dirty[a1] = true
+    -- The sell coin is answered from the bags, and this is every change of them: one number is what lets the
+    -- header coin keep its answer across the three passes an open makes (see Bags:RefreshSellCoin).
+    Bags.bagGen = (Bags.bagGen or 0) + 1
     -- The counts in the tooltip read our own bags live but are cached per character, and
     -- with the window shut nothing captures, so the own row kept the number it was filled
     -- with. A buy, a loot or a deposit moves the item and not one of our windows.
@@ -1160,10 +1175,10 @@ local function onProfessionsOpened()
   autoOpenBags("professions")
 end
 
--- The guild bank on the classic client. That client has no interaction manager, so the banker never
--- arrives as Enum.PlayerInteractionType.GuildBanker and the switch above never hears of it: the guild
--- bank announces itself on its own event instead, and the same switch is answered here. Retail is left
--- alone -- it reports the same visit through the manager, and answering both events there would take one
+-- The guild bank on Forever. That client is a mainline one on the 12.1 engine (1.60 interface) and does have
+-- an interaction manager, but it announces the guild vault on its own event rather than through the manager's
+-- GuildBanker type, so the switch above never hears of it: the same switch is answered here. Retail is left
+-- alone -- it reports the visit through the manager, and answering this event there as well would take one
 -- open for two and read the window shut while it is still up.
 
 -- The manager is the one place a visit is announced on retail. A client without one has only each
@@ -1173,6 +1188,9 @@ local HAS_INT_MANAGER = (C_PlayerInteractionManager
 
 local function onGuildBankOpened()
   if not ns.IsForever then return end
+  -- The vault is announced before its window is on screen here, so the bags are told first: the pass that
+  -- opens them beside it then draws the grey in its own pass, instead of paying a second one for it.
+  if ns.SetGuildDim then ns.SetGuildDim(true) end
   if ns.Recent then ns.Recent:VisitOpen() end
   autoOpenBags("guildbank")
   -- The guild bank takes items one stack at a time, like a trade: the grouped view has to lift the
@@ -1348,8 +1366,6 @@ on.PLAYER_ACCOUNT_BANK_TAB_SLOTS_CHANGED = onBankSlots
 on.BAG_CONTAINER_UPDATE = onBankSlots
 
 ev:SetScript("OnEvent", function(_, event, a1, a2)
-  -- The perf sampler hangs these names on the frame it measures, so a slow tick can say which of this file's
-  -- entry points it was. One table lookup per event while no run is armed, and one tinsert while one is.
   local h = on[event]
   if h then h(event, a1, a2) end
 end)

@@ -968,8 +968,8 @@ function Rec:Refresh()
     -- the header and the grid moved with it: nothing inside the grid changed. So the page is settled from the
     -- two heights alone (see Bags:SyncRows), the way a Favorites band reports its own, and in this pass rather
     -- than a frame later: a full Bags:Layout here restated every cell of the window on the same event that
-    -- brought the row in -- 10 to 16 ms of it, felt as the window freezing on a loot -- and the deferred pass
-    -- showed the row drawn in its new place a frame before the content under it followed.
+    -- brought the row in -- felt as the window freezing on a loot -- and the deferred pass showed the row
+    -- drawn in its new place a frame before the content under it followed.
     local bags = a.bags
     bags.recentH = self:Height(a.size)
     -- Favorites stands under this row, so its band moves with this one's foot; this row's cells hang from the

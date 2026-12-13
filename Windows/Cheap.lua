@@ -370,7 +370,7 @@ local function watchStep()
 end
 function Cheap:Watch()
   if not (WarpeeDB and WarpeeDB.cheapAttach) then return end
-  -- Built on first use: this file is read by the harness, which has no client to hand it a frame.
+  -- Built on first use rather than at load: the file can be read where no client exists to hand it a frame.
   if not watch then
     watch = CreateFrame("Frame")
     watch:Hide()

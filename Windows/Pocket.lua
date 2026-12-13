@@ -218,8 +218,8 @@ local FOREVER_PICKS = {
   { 9172,  "invisibility", 37 }, -- Invisibility Potion
 }
 
--- One id per family, in first-appearance order. `entries` is a parameter so the harness can drive
--- family selection with a fixture instead of the shipped list.
+-- One id per family, in first-appearance order. `entries` is a parameter so family selection can be driven
+-- with a list of its own instead of the shipped one.
 local function foreverPicks(level, entries)
   level = tonumber(level) or 0
   entries = entries or FOREVER_PICKS
@@ -246,7 +246,7 @@ local function foreverPicks(level, entries)
 end
 
 -- The list the picker paints. Retail keeps its fixed list; Forever answers for the level it is given.
--- `forever` is passed rather than read from ns so the harness can exercise both branches without a
+-- `forever` is passed rather than read from ns so both branches can be exercised without a
 -- client.
 local function pickIDs(level, forever, entries)
   if not forever then return RETAIL_PICKS end
@@ -363,11 +363,98 @@ end
 -- and the click overlay. The lists themselves stay apart, this one is its own.
 local pins = {}
 local keyDirty = true
+-- Equipment is not a bag: a piece moved between worn slots changes what the pins draw without moving
+-- anything inside a bag, and the worn half of the scan is taken from the links it was read for. An
+-- equipment event says so here, so the proof below cannot answer "nothing moved" on its behalf.
+local wornDirty = false
+-- How many bag events have arrived, and the one the index was built at. A bag is one of the few things the
+-- client announces every change of, so a stamp that has not moved means every slot still holds what the last
+-- sweep found -- no proof, no read. The pin list itself is not a bag: writing one says so through listDirty,
+-- which the stamp cannot speak for.
+local bagStamp, scanStamp, listDirty = 0, -1, true
 
-local function scan()
-  if not keyDirty then return end
+-- Whether the index stands with no question asked at all: same bag, no pin written since.
+local function indexFresh()
+  return not (listDirty or wornDirty) and scanStamp == bagStamp
+end
+
+-- The index is taken as good, and the stamp says at which bag. Both callers that prove instead of sweeping
+-- come through here, so the next open can answer with the counter alone.
+local function indexHeld()
   keyDirty = false
+  scanStamp, listDirty = bagStamp, false
+end
+
+-- Whether the index the last scan built still describes the bags. Building it sweeps every slot of every
+-- bag -- the most expensive single thing a warm open does -- and this reads one slot per
+-- pin instead. A slot's item only changes with a bag event, which is exactly when the index is marked
+-- dirty, so a pin whose slot now holds something else (the potion was used, the piece was moved) answers
+-- no and the sweep follows. A key pin is proven by its id alone: the cell is painted live from that slot,
+-- so it shows whatever the bag holds there either way. A pin the bags do not hold at all cannot be proven
+-- absent without the sweep, and it takes it.
+local function indexHolds()
+  -- The Recent row is a list of its own and moves without a bag changing: an item used up leaves it and a
+  -- new one takes its place. Each of its cells remembers the slot it was drawn from, so the answer the list
+  -- gives now is compared with that memory -- nothing is placed here, and a row that moved takes the pass.
+  local R = ns.Recent
+  if R and R.PocketOn and R:PocketOn() then
+    local recMax = Pocket.recMax or 0
+    if recMax > 0 then
+      -- Feed answers the whole row in one call. Where is asked once per cell and returns the pair, not a
+      -- single value: written through `feed and R:Where(x)` the second answer would be dropped, and every
+      -- filled cell would read as having moved.
+      local feed = R.Feed and R:Feed(Pocket:RecentCount())
+      if not feed then return false end
+      for i = 1, recMax do
+        local b = Pocket.recSlots[i]
+        if b then
+          local bag, slot = R:Where(feed[i])
+          if (bag or nil) ~= (b.pkBag or nil) or (slot or nil) ~= (b.pkSlot or nil) then return false end
+        end
+      end
+    end
+  end
+  local get = C_Container and C_Container.GetContainerItemID
+  local list = Pocket:List()
+  if not (get and list) then return false end
+  if not next(list) then return true end
+  local any = false
+  for i = 1, Pocket:Count() do
+    local pin = list[i]
+    if pin then
+      local id = ns.ItemStubID(pin)
+      local bag = id and pins.idBag and pins.idBag[id]
+      local slot = bag and pins.idSlot and pins.idSlot[id]
+      if slot then
+        if get(bag, slot) ~= id then return false end
+      elseif not (id and pins.wornKey
+                  and (pins.wornKey[tostring(id)]
+                       or (ns.ItemKey and pins.wornKey[ns.ItemKey(pin) or false]))) then
+        -- Not in a bag the sweep found it in and not on the body either: a pin the player no longer carries,
+        -- and only the sweep can say whether the bags hold it somewhere else. The worn half is keyed both
+        -- ways -- by the bare id and by the folded key (see addWorn in ItemButton) -- because a pin may be
+        -- held as either.
+        return false
+      end
+      any = true
+    end
+  end
+  return any
+end
+
+local function scan(full)
+  if not keyDirty then return end
+  if not (full or wornDirty) then
+    -- The same bag as the last sweep is the cheapest proof there is, and the common one: opening and closing
+    -- the window moves nothing, so no slot is read at all.
+    if indexFresh() or indexHolds() then
+      indexHeld()
+      return
+    end
+  end
+  keyDirty, wornDirty = false, false
   ns.PinScan(Pocket:List(), Pocket:Count(), pins)
+  scanStamp, listDirty = bagStamp, false
 end
 
 local function locate(pin)
@@ -386,8 +473,10 @@ local deferred, tipDirty = false, false
 -- every list write, and a tooltip set under the cursor on each of them would blink. The
 -- placement is a frame late, so the rebuild waits for it: by then the cursor has let go of
 -- the item and IsMouseOver answers about the cell instead of about a drag still in flight.
+-- A list write is also the one change the bag stamp cannot describe: the bags are exactly as
+-- they were, and the index still names the slots the old list asked for.
 local function later(tip)
-  if tip then tipDirty = true end
+  if tip then tipDirty, listDirty = true, true end
   if deferred then return end
   deferred = true
   C_Timer.After(0, function()
@@ -399,8 +488,8 @@ end
 
 -- One paint per frame, not one per item. Opening the popup asks the client for every id of the Popular list, and
 -- each answer lands as its own ITEM_DATA_LOAD_RESULT: the popup repainted its whole grid for every one of them --
--- a hundred and twelve full paints of forty-nine cells for a single open, which is the ninety milliseconds the
--- report showed. A paint that is already owed covers whatever arrives before it runs, so the answers become one
+-- a hundred and twelve full paints of forty-nine cells for a single open. A paint that is already owed covers
+-- whatever arrives before it runs, so the answers become one
 -- pass. The same door serves the bag events, the theme and the popup's own settings, which all repaint it for the
 -- same reason: the picture is the same until the frame the client is about to draw.
 local picksSoon
@@ -799,6 +888,68 @@ function Pocket:Cooldowns()
   end
 end
 
+-- The Popular popup. It is a window of its own -- the favorites face stands beside the bags, not over the
+-- pocket -- and it is built here rather than inside Build so it exists whether the pocket's window does or
+-- not: the favorites row's Add fills the bags' list, and a pocket switched off in the settings is never
+-- built at all, which left that Add opening nothing. Made once, on the first ask either way.
+function Pocket:BuildPicksFrame()
+  if self.picksFrame then return self.picksFrame end
+  local picks = CreateFrame("Frame", "WarpeePocketPicks", UIParent, "BackdropTemplate")
+  Theme:Panel(picks, "bg", "stroke")
+  Theme:Window(picks)
+  picks:SetFrameStrata("HIGH")
+  picks:SetClampedToScreen(true)
+  picks:EnableMouse(true)
+  picks:Hide()
+  ns.EscClose(picks)
+  -- The popup is a window of its own, and the favorites face stands beside the bags rather than over the
+  -- pocket: it needs the same screen-grid pass the pocket's window takes, or its border and cells land between
+  -- pixels whenever the bags are not on the grid themselves.
+  ns.PixelJob(picks, function(s) ns.AlignToScreen(s) end, "align")
+  -- Every way out of this popup -- its cross, Esc, the favorites section hiding, the pocket closing -- ends
+  -- the same way, with the frame hidden, so the release of the pocket hangs on that one event instead of on
+  -- each path that can close it.
+  picks:HookScript("OnHide", function() if ns.Pocket then ns.Pocket:Unhold(picks) end end)
+  self.picksFrame = picks
+
+  local ptitle = Theme:Title(picks, 14, "band")
+  ns.LocalText(ptitle, "Popular")
+  self.picksTitle = ptitle
+
+  local pclose = ns.CreateGlyphButton(picks, "×", 22)
+  -- The cross puts the popup away; it does not flip its face. Toggling from here meant closing the
+  -- favorites face -- whose mode is "fav" while the toggle asks for "pocket" -- fell through to the other
+  -- branch and reopened the same frame as the pocket's own Popular, so closing one list opened the other.
+  pclose:SetScript("OnClick", function() Pocket:ClosePicks() end)
+  pclose.wpeIconPaint = function(s)
+    local hot = s.wpeHot and not s.offDuty
+    ns.TintMarkX(s, hot and "text" or "dim")
+  end
+  pclose.wpeIconPaint(pclose)
+  self.picksClose = pclose
+
+
+  -- The same id field the category editor's pin entry uses (Core/Widgets.lua): a number box that takes
+  -- nothing but digits, with a live preview of the item that id names beside it, so what was typed is seen
+  -- to resolve before it lands in the list — the icon and the name, exactly as the pins panel shows
+  -- them. Enter adds it and the "+" does the same; a shift-clicked link arrives as its bare id. The
+  -- preview gives feedback before the item lands in the grid. Losing focus still empties it, so nothing
+  -- typed is left standing when the panel closes.
+  local field = ns.CreateIdField(picks, {
+    hint = "Add ID",
+    height = BOX_H,
+    font = FONT - 2,
+    smallFont = FONT - 3,
+    -- The box commits into the list this face fills: the favorites one takes the id itself, the pocket's
+    -- own takes a pin. Read at commit time, so the text always lands in the face the player is looking at.
+    onCommit = function(txt)
+      if picksMode == "fav" and ns.Fav then ns.Fav:AddByText(txt) else Pocket:AddByText(txt) end
+    end,
+  })
+  self.idField = field
+  return picks
+end
+
 function Pocket:Build()
   if self.frame then return self.frame end
   local w = CreateFrame("Frame", "WarpeePocket", UIParent, "BackdropTemplate")
@@ -916,59 +1067,7 @@ function Pocket:Build()
   recLine:Hide()
   self.recLine = recLine
 
-  local picks = CreateFrame("Frame", "WarpeePocketPicks", UIParent, "BackdropTemplate")
-  Theme:Panel(picks, "bg", "stroke")
-  Theme:Window(picks)
-  picks:SetFrameStrata("HIGH")
-  picks:SetClampedToScreen(true)
-  picks:EnableMouse(true)
-  picks:Hide()
-  ns.EscClose(picks)
-  -- The popup is a window of its own, and the favorites face stands beside the bags rather than over the
-  -- pocket: it needs the same screen-grid pass the pocket's window takes, or its border and cells land between
-  -- pixels whenever the bags are not on the grid themselves.
-  ns.PixelJob(picks, function(s) ns.AlignToScreen(s) end, "align")
-  -- Every way out of this popup -- its cross, Esc, the favorites section hiding, the pocket closing -- ends
-  -- the same way, with the frame hidden, so the release of the pocket hangs on that one event instead of on
-  -- each path that can close it.
-  picks:HookScript("OnHide", function() if ns.Pocket then ns.Pocket:Unhold(picks) end end)
-  self.picksFrame = picks
-
-  local ptitle = Theme:Title(picks, 14, "band")
-  ns.LocalText(ptitle, "Popular")
-  self.picksTitle = ptitle
-
-  local pclose = ns.CreateGlyphButton(picks, "×", 22)
-  -- The cross puts the popup away; it does not flip its face. Toggling from here meant closing the
-  -- favorites face -- whose mode is "fav" while the toggle asks for "pocket" -- fell through to the other
-  -- branch and reopened the same frame as the pocket's own Popular, so closing one list opened the other.
-  pclose:SetScript("OnClick", function() Pocket:ClosePicks() end)
-  pclose.wpeIconPaint = function(s)
-    local hot = s.wpeHot and not s.offDuty
-    ns.TintMarkX(s, hot and "text" or "dim")
-  end
-  pclose.wpeIconPaint(pclose)
-  self.picksClose = pclose
-
-
-  -- The same id field the category editor's pin entry uses (Core/Widgets.lua): a number box that takes
-  -- nothing but digits, with a live preview of the item that id names beside it, so what was typed is seen
-  -- to resolve before it lands in the list — the icon and the name, exactly as the pins panel shows
-  -- them. Enter adds it and the "+" does the same; a shift-clicked link arrives as its bare id. The
-  -- preview gives feedback before the item lands in the grid. Losing focus still empties it, so nothing
-  -- typed is left standing when the panel closes.
-  local field = ns.CreateIdField(picks, {
-    hint = "Add ID",
-    height = BOX_H,
-    font = FONT - 2,
-    smallFont = FONT - 3,
-    -- The box commits into the list this face fills: the favorites one takes the id itself, the pocket's
-    -- own takes a pin. Read at commit time, so the text always lands in the face the player is looking at.
-    onCommit = function(txt)
-      if picksMode == "fav" and ns.Fav then ns.Fav:AddByText(txt) else Pocket:AddByText(txt) end
-    end,
-  })
-  self.idField = field
+  self:BuildPicksFrame()
 
 
   w:Hide()
@@ -1082,7 +1181,14 @@ end
 -- the full pass. Layout writes openSig on its way out, so a warm open is one string compare and a show.
 function Pocket:NeedsLayout()
   if not (self.frame and self.openSig) then return true end
-  if self.cold or keyDirty then return true end
+  if self.cold then return true end
+  if keyDirty then
+    -- A bag event is not a change of picture. With every pin proven to still sit in the slot the last
+    -- pass drew it in, this open stands as it stood, and the cells answer for their own facts in Resume
+    -- -- a merged stack moves a badge, and that paint reads the slot without placing anything.
+    if wornDirty or not (indexFresh() or indexHolds()) then return true end
+    indexHeld()
+  end
   local n, m = self:Cols() * self:Rows(), self:RecentCount()
   if (self.warmed or 0) < n or (self.recWarmed or 0) < m then return true end
   return self.openSig ~= self:LayoutSig()
@@ -1092,6 +1198,26 @@ end
 -- right and only has to be shown. The two passes that run on a clock of their own are asked again -- a cooldown
 -- that started while the window was shut, a search that dims a cell -- and neither of them places anything.
 function Pocket:Resume()
+  -- The picture stands, but the cells still read their item. A stack merged or split while the window was
+  -- shut moves the count badge, a quest taken moves the marker, a piece repaired moves the durability --
+  -- and none of them moves a cell. The paint is the cell's own guard, so a cell whose facts did not move
+  -- costs one early return, and this is what lets the open skip the pass that places everything.
+  --
+  -- One guard over the whole loop: the cells are read only when the bag or an answer really moved since the
+  -- last paint. A merge arrives with a bag event, a dropped answer with a new verdict generation, and the
+  -- open-and-shut the player repeats a hundred times a session moves neither -- so it paints nothing.
+  local gen, tick = ns.VerdictGen or 0, ns.VerdictTick or 0
+  if self.paintStamp ~= bagStamp or self.paintGen ~= gen or self.paintTick ~= tick then
+    for i = 1, (self.max or 0) do
+      local b = self.slots[i]
+      if b and b.link and b.holder and b.holder:IsShown() then ns.UpdateItemButton(b) end
+    end
+    for i = 1, (self.recMax or 0) do
+      local b = self.recSlots[i]
+      if b and b.link and b.holder and b.holder:IsShown() then ns.UpdateItemButton(b) end
+    end
+    self.paintStamp, self.paintGen, self.paintTick = bagStamp, gen, tick
+  end
   self:Cooldowns()
   self:ApplySearch()
 end
@@ -1106,6 +1232,23 @@ function Pocket:Layout()
   local recRows, recCount = self:RecentRows(), self:RecentCount()
   local n = cols * rows
   if (self.warmed or 0) < n or (self.recWarmed or 0) < recCount then self:Warm() end
+  -- Every cell, ghost and catcher is placed on every pass, and one open runs three of them while the bag
+  -- events land. A cell that is put back where it already stands still makes the client resolve that anchor
+  -- again, and the Show that follows pays for it -- a Show with nothing to re-anchor is cheap, the same Show
+  -- after a placement is not (see ns.PlaceRect). So the rectangle each frame was last given is kept and a
+  -- repeat is The pixel unit is part of the signature because SnapPoint divides by it: the same numbers at
+  -- another scale are another rectangle, and a scale change has to go through. The window's own move is not
+  -- in it: a cell hangs off the window's own corner and rides with it without being placed again.
+  local unit = ns.PixelUnit(w)
+  local function seat(f, px, py, cellSize, box)
+    if not f then return end
+    local sig = ("%.5f|%.2f|%.2f|%.2f"):format(unit, px, py, cellSize)
+    if f.wpeSeatSig == sig then return end
+    f.wpeSeatSig = sig
+    if box then ns.SnapBox(f, cellSize, cellSize) else ns.SnapSize(f, cellSize, cellSize) end
+    f:ClearAllPoints()
+    ns.SnapPoint(f, "TOPLEFT", w, "TOPLEFT", px, -py)
+  end
   local band = Theme:HeaderBand(w, BAND)
   local head = band and (band + 6) or (30 + Theme:TopInset())
   local mid = (band or head) / 2 + Theme:TitleDrop() + Theme:ContentPad("top")
@@ -1200,9 +1343,7 @@ function Pocket:Layout()
           -- (see Features/Favorites.lua).
         end
         local h = b.holder
-        ns.SnapSize(h, size, size)
-        h:ClearAllPoints()
-        ns.SnapPoint(h, "TOPLEFT", w, "TOPLEFT", px, -py)
+        seat(h, px, py, size)
         h:Show(); b:Show()
         b.wpeForce = R:Got(id)
         if repaint then
@@ -1276,9 +1417,7 @@ function Pocket:Layout()
       end
       if live then
         local h = b.holder
-        ns.SnapSize(h, size, size)
-        h:ClearAllPoints()
-        ns.SnapPoint(h, "TOPLEFT", w, "TOPLEFT", px, -py)
+        seat(h, px, py, size)
         h:Show(); b:Show()
         if repaint then
           b.link = nil
@@ -1288,17 +1427,13 @@ function Pocket:Layout()
       else
         if b then b.holder:Hide(); b.pkBag = nil end
         if g then
-          ns.SnapBox(g, size, size)
-          g:ClearAllPoints()
-          ns.SnapPoint(g, "TOPLEFT", w, "TOPLEFT", px, -py)
+          seat(g, px, py, size, true)
           ns.PaintPin(g, pin, pins)
           g:Show()
         end
       end
       if c then
-        ns.SnapBox(c, size, size)
-        c:ClearAllPoints()
-        ns.SnapPoint(c, "TOPLEFT", w, "TOPLEFT", px, -py)
+        seat(c, px, py, size, true)
         c.wpeLockable = live or nil
         c:Show()
       end
@@ -1332,8 +1467,11 @@ function Pocket:Layout()
   -- every open after any bag event a full pass. One walk of the pin list buys the warm path back.
   scan()
   -- The picture just built is the one a warm open compares against: the signature is written here, by the pass
-  -- that laid every cell out, and never by Resume -- which places nothing and so has nothing to vouch for.
+  -- that laid every cell out, and never by Resume -- which places nothing and so has nothing to vouch for. The
+  -- paint marks go with it: this pass repainted every live cell, so a Resume under the same bag has nothing
+  -- left to read.
   self.openSig = self:LayoutSig()
+  self.paintStamp, self.paintGen, self.paintTick = bagStamp, ns.VerdictGen or 0, ns.VerdictTick or 0
   ns.SnapWindowSoon(w)
 end
 
@@ -1559,7 +1697,10 @@ function Pocket:ClosePicks()
 end
 
 function Pocket:TogglePicks(mode, frame, x, y)
-  local p = self.picksFrame
+  -- The popup is built with the pocket's window, and a pocket switched off in the settings never builds
+  -- that window: the favorites row's Add fills the bags' own list, so it has to reach the popup with the
+  -- pocket out of the picture. Built here on the first ask a window that was never made.
+  local p = self.picksFrame or self:BuildPicksFrame()
   if not p then return end
   local want = (mode == "fav") and "fav" or "pocket"
   if p:IsShown() and picksMode == want then
@@ -1604,7 +1745,10 @@ function Pocket:Refresh()
   -- The item is not gone, it is on the cursor. The drop clears the cursor and asks again -- the
   -- frame-late pass in Drop, and PinFromCursor for a drop on a cell -- so waiting loses nothing.
   if self.lifted and CursorHasItem() then return end
-  self:Layout()
+  -- The same gate the open reads: a bag event that moved nothing the window draws leaves the picture
+  -- standing, and the pass that places every cell is paid only when one really moved. This runs on every
+  -- bag event while the window stands, so it is the one place where that pass is worth questioning.
+  if self:NeedsLayout() then self:Layout() else self:Resume() end
   if self.picksFrame and self.picksFrame:IsShown() then self:PaintPicksSoon() end
 end
 
@@ -1664,6 +1808,11 @@ end
 
 function Pocket:Close()
   if self.idField then self.idField.box:SetText(""); self.idField.box:ClearFocus(); self.idField:Preview() end
+  -- A closed pocket is nobody's: the record a list left behind names a hide that no longer has a pocket to
+  -- give back. Kept, it made the next list open that same window do nothing (Hold sees a record and returns)
+  -- and made that list's own close show a pocket the player had put away. The exposure goes with it: it is a
+  -- word about one open, and this window is closing.
+  self.hidden, self.exposed = nil, nil
   if self.picksFrame then self.picksFrame:Hide() end
   if self.frame then self.frame:Hide() end
   self.solo = nil
@@ -1722,6 +1871,14 @@ function Pocket:Unhold(list)
   self.hidden = nil
   local w = self.frame
   if not w then return end
+  -- A list steps the pocket aside, it does not give the pocket a home: it comes back only where it would
+  -- have stood without the list. The lists hang off a window, and the bags' own close is the word on a pocket
+  -- that followed them -- it leaves with them (Windows/Bags.lua, its OnHide). The close runs the list's Hide,
+  -- so a pocket shown here landed on a screen the bags had just left: seen when a saved box of another
+  -- character was closed with the character list on it. A pocket the player opened on its own is nobody's to
+  -- put down, so it comes back whatever window closed beside it.
+  local bags = ns.Bags and ns.Bags.frame
+  if not (self.solo or (bags and bags:IsShown())) then return end
   local dx, dy = 0, 0
   local win = h.win
   if h.follow and win and h.wl and h.wt and win.GetLeft and win.GetTop then
@@ -1827,6 +1984,10 @@ ev:SetScript("OnEvent", function(_, event, a1, a2)
   end
   if event == "BAG_UPDATE_DELAYED" or event == "PLAYER_EQUIPMENT_CHANGED"
      or event == "EQUIPMENT_SETS_CHANGED" or event == "EQUIPMENT_SWAP_FINISHED" then
+    -- What the pins draw of the worn copy is read from the equipment, not from a bag, so these three
+    -- cannot be answered by looking at the bags: the proof in scan says so and sweeps. The stamp is the
+    -- bags' own, so only a bag moves it: an equipment change is not a bag and is answered by wornDirty.
+    if event == "BAG_UPDATE_DELAYED" then bagStamp = bagStamp + 1 else wornDirty = true end
     later()
     return
   end

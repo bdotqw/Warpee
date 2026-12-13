@@ -75,8 +75,9 @@ local function sellRepaint(key)
   local B = ns.Bags
   if B and B.frame and B.frame:IsShown() then B:Layout() end
   -- A mark or a lock changed what the scan would take, so the header coin re-reads the bags: marking a
-  -- kept piece lights it, locking the last sellable one darkens it.
-  if B and B.RefreshSellCoin then B:RefreshSellCoin() end
+  -- kept piece lights it, locking the last sellable one darkens it. Forced, because the bags themselves did
+  -- not move: what changed is the store the scan consults, and no bag event will say so.
+  if B and B.RefreshSellCoin then B:RefreshSellCoin(true) end
   local Bank = ns.Bank
   if Bank then
     if key and Bank.RepaintMark then Bank:RepaintMark(key) else Bank:Repaint() end
@@ -741,7 +742,10 @@ ev:SetScript("OnEvent", function(_, event)
     Vendor.repaired = nil
     settleMarks()
     finish()
-    if ns.Bags then ns.Bags:VendorState() end
+    -- A stall going away can only take its refusals with it, so the edge is told which way it points and the
+    -- greyed cells are the only ones asked again. The bags are still up here: Core closes them on the
+    -- interaction hide that follows, so a full pass was repainting a window about to disappear.
+    if ns.Bags then ns.Bags:VendorState("vendorClosed") end
   elseif event == "PLAYER_ENTERING_WORLD" then
     -- The world is up and the bags read true: the moment the folded-in gear locks can be moved onto
     -- the copies the player is carrying.

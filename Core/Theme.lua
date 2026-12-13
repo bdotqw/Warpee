@@ -499,6 +499,22 @@ function ns.CharStops(s)
   return stops
 end
 
+-- A font string keeps the font it already wears. SetFont resolves the face and lays the string's glyphs out
+-- again on every call, and at a ui scale that is not a whole number of pixels per point the run can land on
+-- the neighbouring pixel after that re-layout: measured as every category caption, every group name and the
+-- slot count stepping one pixel sideways on a pass that only moved an item. The written font is the one a
+-- layout re-asks for on every pass, so it has to be told apart from a change of face, size or outline. The
+-- client is asked what the string carries rather than a stamp kept here, because a skin, a profile or a
+-- font change may set the face by another door; only a write that would change nothing is skipped.
+function ns.FontOnce(fs, path, size, flags)
+  if not (fs and path and size) then return end
+  flags = flags or ""
+  local havePath, haveSize, haveFlags = fs:GetFont()
+  if havePath == path and haveSize == size and (haveFlags or "") == flags then return end
+  fs:SetFont(path, size, flags)
+  return fs
+end
+
 -- Fit a caption name into maxW pixels: the whole name when it clears, else the longest glyph prefix that
 -- still fits once the ellipsis is appended. Binary search over the character boundaries, measured in the
 -- label's own font so a font swap or resize re-cuts on the next layout.
@@ -507,20 +523,63 @@ end
 -- keepCase preserves localized and custom names instead of forcing capitals.
 function ns.FitLabel(label, name, maxW, keepCase)
   local up = keepCase and (name or "") or ns.Upper(name or "")
-  label:SetText(up)
-  if maxW <= 0 or label:GetStringWidth() <= maxW then return false end
-  local stops = ns.CharStops(up)
-  local lo, hi, best = 1, #stops - 1, 0
-  while lo <= hi do
-    local mid = math.floor((lo + hi) / 2)
-    label:SetText(up:sub(1, stops[mid + 1]) .. ELLIPSIS)
-    if label:GetStringWidth() <= maxW then best = mid; lo = mid + 1 else hi = mid - 1 end
+  -- The same caption, cut against the same width and drawn in the same font, is not written again: a
+  -- SetText on an unchanged string still makes the font string lay its glyphs out, and a pass that only
+  -- moved an item stepped a category name one pixel sideways on that re-layout. The key carries the width
+  -- the cut is measured against and the font it is drawn in, so a theme or a caption that really changed
+  -- still goes through the measuring below.
+  local f, fs, ff
+  if label.GetFont then f, fs, ff = label:GetFont() end
+  local fontKey = tostring(f) .. "\1" .. tostring(fs) .. "\1" .. tostring(ff)
+  local key = tostring(maxW) .. "\1" .. (keepCase and "1" or "0") .. "\1" .. up .. "\1" .. fontKey
+  if label.wpeFitKey == key then return label.wpeFitCut and true or false end
+  -- The key names the width the caption was cut against, and in the grouped view that width moves on its
+  -- own: a caption may reach half the gutter to the section beside it, and the section beside it changes
+  -- width whenever a piece moves between categories. So a pass that only moved an item rewrote captions
+  -- whose visible text did not change at all -- the reported "category names step one pixel and back".
+  -- The room only matters through the answer it gives, so a room inside the answer's own range is not a
+  -- rewrite: a whole name stays whole while the room still clears it, and a cut name keeps its cut while
+  -- the room lies between the width the cut took and the width one more glyph would have asked for.
+  if label.wpeFitName == up and label.wpeFitFont == fontKey then
+    local took = label.wpeFitWidth or 0
+    if not label.wpeFitCut then
+      if maxW <= 0 or maxW >= took then
+        label.wpeFitKey = key
+        return false
+      end
+    elseif maxW >= (label.wpeFitLow or 0) and maxW < (label.wpeFitHigh or -1) then
+      label.wpeFitKey = key
+      return true
+    end
   end
-  label:SetText(best == 0 and ELLIPSIS or (up:sub(1, stops[best + 1]) .. ELLIPSIS))
-  -- The caption did not fit and was cut, so the caller can offer the whole name in a tooltip. Returned
-  -- rather than read off IsTruncated(), which stays false here: the ellipsis is written by hand into a
-  -- string that does fit, so the engine sees no truncation.
-  return true
+  local cut = false
+  local low, high = 0, -1
+  label:SetText(up)
+  local took = label:GetStringWidth()
+  if maxW > 0 and took > maxW then
+    local stops = ns.CharStops(up)
+    local lo, hi, best = 1, #stops - 1, 0
+    -- `low` is the width of the cut that is kept and `high` the width one more glyph would need, so the cut
+    -- is right for every room in between and the guard above can answer a drifting room without measuring.
+    while lo <= hi do
+      local mid = math.floor((lo + hi) / 2)
+      label:SetText(up:sub(1, stops[mid + 1]) .. ELLIPSIS)
+      local w = label:GetStringWidth()
+      if w <= maxW then best, low = mid, w; lo = mid + 1 else high = w; hi = mid - 1 end
+    end
+    label:SetText(best == 0 and ELLIPSIS or (up:sub(1, stops[best + 1]) .. ELLIPSIS))
+    -- The caption did not fit and was cut, so the caller can offer the whole name in a tooltip. Returned
+    -- rather than read off IsTruncated(), which stays false here: the ellipsis is written by hand into a
+    -- string that does fit, so the engine sees no truncation.
+    cut = true
+  end
+  -- wpeFitWidth is the room the whole name asks for, kept so the guard above can tell "still clears" from
+  -- "needs cutting" without measuring the string again on every pass; the two cut widths do the same for a
+  -- caption that had to be shortened.
+  label.wpeFitKey, label.wpeFitCut = key, cut
+  label.wpeFitName, label.wpeFitFont = up, fontKey
+  label.wpeFitWidth, label.wpeFitLow, label.wpeFitHigh = took, low, high
+  return cut
 end
 
 -- A backdrop colour goes in through these two and nowhere else. The pixel job below
@@ -872,11 +931,11 @@ local SNAP_HOLD, SNAP_LOOP = 0.5, 3
 
 function ns.SnapWindowSoon(frame)
   if not (frame and frame.wpePixelWindow and frame:IsShown()) or frame.wpePixelBusy or frame.wpePixelQ then return end
-  -- The measured fault this guards against: a snapshot window was walked whole thirty times a second, 1.5 ms
-  -- each, every pass nudging it half a pixel, the nudge changing the size the OnSizeChanged hook watches, and
-  -- that re-arming the snap -- 45 ms of a 33 ms frame budget spent on a window that never landed. A snap that
-  -- found nothing to move keeps asking at once (that is still a wrong layout); one that has moved the window
-  -- three times in a row without settling waits half a second.
+  -- The fault this guards against: a snapshot window was walked whole on every frame, each pass nudging it half
+  -- a pixel, the nudge changing the size the OnSizeChanged hook watches, and that re-arming the snap -- every
+  -- frame's budget spent on a window that never landed. A snap that found nothing to move keeps asking at once
+  -- (that is still a wrong layout); one that has moved the window three times in a row without settling waits
+  -- half a second.
   if (frame.wpeSnapRepeat or 0) >= SNAP_LOOP and frame.wpeSnapMovedAt
      and (GetTime() - frame.wpeSnapMovedAt) < SNAP_HOLD then
     return

@@ -281,7 +281,8 @@ end
 -- The next bank slot this run can aim a piece at, or nil when the bank is full. The list is walked once and
 -- each candidate is confirmed with a single read, because walking for an empty slot is what a move would
 -- otherwise pay: it reads every occupied slot of every open tab, and as the deposit fills the front the
--- empties -- and so the walk -- sit further along (4.7 ms a move, 141 ms of a 30-piece transfer). The list
+-- empties -- and so the walk -- sit further along, so a transfer of thirty pieces pays that walk on every
+-- move. The list
 -- lives in the transfer's `alloc` and is carried across its moves; a candidate filled or locked since the
 -- walk is skipped rather than aimed at. When the list runs out it is walked once more, so a slot freed
 -- mid-run (the user's own click, the game's auto-deposit) is still found.
@@ -471,22 +472,113 @@ function ns.BankRightClickDeposit(b)
   return bankDepositMove(bag, slot, alloc, order)
 end
 
-function ns.RefreshBagDim()
+-- The edges that can only take a reason away, by the name the calling handler passes. One table so a new
+-- close is one line and the rule is read in one place: adding a close here can only make that edge cheaper,
+-- never change what a cell draws, because the cheap path re-asks the whole blocked chain for the cells that
+-- were grey and keeps the rest exactly as they were.
+local DIM_CLOSE = {
+  bankClosed = true,
+  houseClosed = true,
+  guildClosed = true,
+  mailClosed = true,
+  vendorClosed = true,
+}
+
+function ns.RefreshBagDim(kind)
+  -- Every close of a window whose rule is "this slot will not take it" is an edge that can only remove
+  -- blocks: a piece refused by the bank, the house, the guild vault, the post or the merchant is refused by
+  -- that one window, and no piece becomes refused by a window going away. Those edges take the cheap path:
+  -- the cells keep the answer they have and only the grey ones are asked again. A full pass here is what made
+  -- the next bag open pay for a bank that had already been shut, and what a house closing paid for a cold
+  -- open it had just greyed. An open is the other direction -- it can only add a reason -- so it stays a
+  -- full pass, and so does a context edge (the client's own socket, scrapper or upgrade).
+  --
+  -- The cheap path is asked *after* the fingerprint below, not before it. A close whose line has not moved
+  -- cannot have changed one cell's answer -- the line holds every rule that can grey a cell -- and the cheap
+  -- path still re-asks and re-stamps the whole pool and repaints the header for a picture that is already
+  -- right. A warm mailbox close paid ClearBlocks and BrowseState for a visit that never opened the Send
+  -- tab, on both paths a mailbox closes by (Esc and its corner cross). The cheap path is
+  -- still the answer to a close that did move a rule; it is only no longer the answer to one that did not.
+  --
   -- Every interaction edge in the addon comes through here (the house, the guild vault, mail, the merchant,
   -- the item context callback the client fires on any window opening, closing or switching, and the bank's
   -- own open, close and type switch), and a context edge is the only thing that can change what the cells
   -- read as blocked between two passes. So the stamp the blocked answer is kept under is moved here, before
   -- the early return below, and the redraw that follows recomputes it once per cell. The chips' kept counts
   -- go with it: a query walked against the old bank, tab or deposit type says nothing about the new one.
+  --
+  -- Before any of that: an edge that carries the answer the last pass already painted is not an edge. The
+  -- client fires its own item-context event on every window opening, and the bags' own open painted that
+  -- same answer a moment earlier -- a cold open at the vault painted every cell twice that way. The
+  -- stamp is what that pass left the rules answering (Bags:Layout's tail and Bags:ClearBlocks write it), so
+  -- a match here means the picture is already the one this edge would draw: no generation move, no repaint,
+  -- nothing for the pass after it to redo.
+  --
+  -- A live client context is left out of the gate on purpose: it is asked as an identity, and which cells it
+  -- refuses comes from the item the frame holds, so a context that moved its subject can answer the one
+  -- probe the same way twice while refusing a different set. There the full pass is the only correct answer.
+  -- The depositing contexts are the exception (see ns.CtxStill): their rule is the item itself, and they are
+  -- what the vault and the bank hold while their windows are up.
+  local now
+  if ns.DimSig and ns.Bags then
+    local ctx = ns.CtxProbe and ns.CtxProbe() or nil
+    now = ns.DimSig(ctx)
+    local open = ns.CtxOpen and ns.CtxOpen()
+    if open == nil then open = ctx ~= nil and ctx ~= 0 end
+    if open and ns.CtxStill and ns.CtxStill() then open = false end
+    -- No stamp at all: the pool has never been painted, so there is no picture for this edge to correct --
+    -- the open that lays the window out owns it, and it is already coming (no stamp means no pass has run
+    -- this session, which is exactly what Bags:NeedsLayout answers yes to). Painting here was a second full
+    -- pass: a cold open at the vault painted every cell twice. The generation still moves,
+    -- so every cell is asked again by the pass that draws them.
+    if ns.Bags.dimPainted == nil then
+      if ns.BumpBlocked then ns.BumpBlocked() end
+      if ns.Bags then ns.Bags.armQ = nil end
+      if ns.Bank then ns.Bank.armQ = nil end
+      return
+    end
+    if not open and ns.Bags.dimPainted == now then
+      -- Nothing new to say: the picture on screen is the one this edge would draw.
+      return
+    end
+  end
+  if kind and DIM_CLOSE[kind] and ns.Bags and ns.Bags.ClearBlocks then
+    -- Reached only when the line above moved (or a client context is up): the window that refused these
+    -- cells is gone, so only the cells it greyed are asked again and the rest keep the picture they have.
+    -- The grey ones are painted even while the window is shut: a warm open (Bags:Resume) repaints only the
+    -- cells it is handed, so a look left behind here is the look the player sees next -- that was the bank
+    -- closed with the bags already away, its greys standing until some later search pass drew over them.
+    -- The line is stamped once more below (see the note there), so a second word for one close -- the post
+    -- sends two, the window and its Send tab -- finds the new line already standing and costs nothing.
+    if ns.Bags.frame and ns.Bags.frame:IsShown() then
+      ns.Bags:ClearBlocks(true)
+    else
+      ns.Bags:ClearBlocks(false)
+    end
+    if ns.Bags.BrowseState then ns.Bags:BrowseState() end
+    -- The line this close leaves, written from the same read the gate compared: ClearBlocks stamps one of
+    -- its own, but it builds the line without the context probe the gate asks, so the two can disagree over
+    -- a live context and make the next word for the same close paint again. This is the line the gate will
+    -- compare against, so it is the one kept.
+    if now then ns.Bags.dimPainted = now end
+    return
+  end
   if ns.BumpBlocked then ns.BumpBlocked() end
   if ns.Bags then ns.Bags.armQ = nil end
   if ns.Bank then ns.Bank.armQ = nil end
+  -- A full pass is already painting every cell, and its tail does this same repaint one line later
+  -- (Bags:Layout ends with ApplySearch and BrowseState). Two passes over the pool for one edge is what a
+  -- cold open at the auction paid. The generation above has already moved,
+  -- so the tail's pass asks the client again and draws the new answer -- nothing is left unpainted.
+  if ns.Bags and ns.Bags.inPass then return end
   if Bags.frame and Bags.frame:IsShown() then
     if Bags.ApplySearch then Bags:ApplySearch() end
     if Bags.BrowseState then Bags:BrowseState() end
   elseif ns.Pocket and ns.Pocket.ApplySearch then
     ns.Pocket:ApplySearch()
   end
+  -- The picture this edge just left is the new stamp: an edge that repeats its answer is free.
+  if ns.DimSig then ns.Bags.dimPainted = ns.DimSig(ns.CtxProbe and ns.CtxProbe() or nil) end
 end
 
 local function addTip(btn, title, extra, side)
@@ -657,7 +749,9 @@ function View:Build()
     self:HideTabSettings()
     if ns.CharPicker then ns.CharPicker:Close() end
     if ns.Vault:SetView("bank", nil) then self:UpdateCharBtn() end
-    ns.RefreshBagDim()
+    -- The window going away is the bank close, whichever of the two paths got here first: only the
+    -- cells it had blocked need a new answer (see RefreshBagDim).
+    ns.RefreshBagDim("bankClosed")
     if self.bankerOpen and not self.closing then
       self.closing = true
       -- An OnHide can run inside the game's own protected close chain, and closing
@@ -766,7 +860,14 @@ function View:Build()
   ns.SnapPoint(freeText, "LEFT", wbTab, "RIGHT", 12, 0)
   self.freeText = freeText
 
+  -- The box is built holding nothing; the guard below reads that as the state the client's first event
+  -- compares against (see the bags' box for the double pass this prevents).
+  self.searchText, self.query = "", ""
   local search = ns.CreateSearchBox(f, function(text)
+    -- The same guard as the bags' box (see the note there): an event that did not change the text is not an
+    -- edit, and a pass over the pool for it is paid for a picture that is already right.
+    if text == self.searchText then return end
+    self.searchText = text
     self.query = (text or ""):lower()
     -- The chip's count waits for the typing to settle (see View:ArmTransfer). The mark and sequence live
     -- on the bags window because both boxes mirror one query: the two timers a mirrored keystroke arms
@@ -2008,7 +2109,7 @@ end
 
 -- Start a pass: claim set, position list and pool cursor start empty. The slot->cell map is deliberately NOT
 -- per pass: a pass can be cut short when a touch sweep takes the draw token, and a map rebuilt per pass would
--- miss those entries and rebind their cells -- 1165 rebounds against 1193 paints on a measured deposit. A cell
+-- miss those entries and rebind their cells -- a deposit then rebinds more cells than it paints. A cell
 -- hidden for a pass keeps its binding.
 function View:BeginPass(st)
   wipe(st.claim)
@@ -2069,8 +2170,12 @@ function View:Acquire(st, c, bare)
   if InCombatLockdown() and not self.snap then self.cold = true; return nil end
   -- The one part of a pass that is a widget being built rather than moved, and the whole difference
   -- between a first open and every open after it: the button is made here and never before.
-  local made = self.snap and ns.CreateVaultButton(st.content)
-               or (bare and ns.CreateBareCell(st.content) or ns.CreateItemButton(st.content, 0, 1))
+  local made
+  if self.snap then
+    made = ns.CreateVaultButton(st.content)
+  else
+    made = bare and ns.CreateBareCell(st.content) or ns.CreateItemButton(st.content, 0, 1)
+  end
   made.view = st
   n = #pool + 1
   pool[n] = made
@@ -2113,8 +2218,8 @@ end
 -- combat: the heavy one comes from ContainerFrameItemButtonTemplate and cannot be created in combat (the
 -- taint rule above), so Acquire refuses it there and the window draws what it already has. Pre-building the
 -- pools at login was tried and taken out again: the client charges the allocation and layout of every new
--- frame to the add-on, and two hundred cells at once measured ~120 ms in a single frame after the world
--- loaded -- with nothing open and nothing asked for.
+-- frame to the add-on, and two hundred cells at once landed as one frame after the world loaded -- with
+-- nothing open and nothing asked for.
 
 function View:PaintKey(size)
   -- The view is part of a cell's paint recipe, so it is part of this key and not only a flag the pass
@@ -2853,7 +2958,11 @@ bankDropWatch:SetScript("OnEvent", function()
   -- left — the window then keeps the picture it had until some later event, a click on a cell or a tab
   -- switch, happens to lay it out. The cursor is the signal that always comes, and a refresh it did not
   -- need costs one pass.
-  if held or b.wasHeld then b:QueueRefresh() end
+  -- Only the drop asks for a pass. A pickup moves nothing: every slot still stands where it was, and the
+  -- full bank layout a cursor change used to queue -- capture over every tab included -- is what made
+  -- lifting one piece stall with this window open. The release is the first moment the bank can
+  -- have changed, and it is the case the note above is about.
+  if b.wasHeld and not held then b:QueueRefresh() end
   b.wasHeld = held
   b:SyncCatZones()
 end)
@@ -4175,11 +4284,11 @@ function View:OnBankClosed()
   self:ArmTransfer()
   if self.snap then
     self:UpdateFooter()
-    ns.RefreshBagDim()
+    ns.RefreshBagDim("bankClosed")
     return
   end
   if self.frame then self.frame:Hide() end
-  ns.RefreshBagDim()
+  ns.RefreshBagDim("bankClosed")
 end
 
 -- Reparenting is the whole trick, and it has to stay the whole trick. A SetScript on

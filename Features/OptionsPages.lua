@@ -872,14 +872,16 @@ local CHARS_PAGE = {
 -- grey rule off, raising the ilvl floor and so on lights or darkens the coin while the panel is open and
 -- the bags sit behind it. Cheaper than VendorState (no lock sweep), since only the coin's read changed.
 local function vendorRuleChanged()
-  if Bags and Bags.RefreshSellCoin then Bags:RefreshSellCoin() end
+  -- Forced: a rule is not a bag. Nothing about the bags moved, so the coin's key cannot see this, and the
+  -- whole point of the rule is to change what the scan would take (see Bags:RefreshSellCoin).
+  if Bags and Bags.RefreshSellCoin then Bags:RefreshSellCoin(true) end
 end
 local V = {}
 function V.ilvl() return tonumber(WarpeeDB.vendorIlvl) or 0 end
 function V.ilvlSet(v)
   WarpeeDB.vendorIlvl = tonumber(v) or 0
   if Bags and Bags.VendorState then Bags:VendorState() end
-  if Bags and Bags.RefreshSellCoin then Bags:RefreshSellCoin() end
+  if Bags and Bags.RefreshSellCoin then Bags:RefreshSellCoin(true) end
 end
 function V.boeGet() return WarpeeDB.vendorKeepBoE ~= false end
 function V.boeSet(v) WarpeeDB.vendorKeepBoE = v and true or false; vendorRuleChanged() end

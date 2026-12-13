@@ -1819,11 +1819,10 @@ function Cats:MoveQuiet() return ctQuiet and true or false end
 Cats.VIEW_GAP = 0.25
 -- ... and the gap a run is laid out on. A pass is a window-sized cost, not a piece-sized one, and what it
 -- really costs is the order: one piece leaving or arriving shifts its whole section and every section
--- after it by a cell, so each of those cells shows a different piece and repaints. Measured on a 30-piece
--- transfer, the bank took 23 full passes at ~71 ms each (1.6 s of a 3.5 s table) and repainted ~58% of
--- its cells on every one of them; the bags took another 23. One pass per moved piece is therefore where a
--- transfer spends its time, so a run's passes are spaced wide and the pieces are shown where they stand in
--- between, through the views' own dirty paths. Spacing moves when the reflow happens, never whether it
+-- after it by a cell, so each of those cells shows a different piece and repaints. A transfer of thirty
+-- pieces paid a full pass per piece and repainted most of the window on every one of them, in both
+-- windows. One pass per moved piece is therefore where a transfer spends its time, so a run's passes are
+-- spaced wide and the pieces are shown where they stand in between, through the views' own dirty paths. Spacing moves when the reflow happens, never whether it
 -- does: the run's own end pass still settles the sorted picture.
 Cats.RUN_GAP = 1
 -- The gap a view should space its full passes by: wide while a run moves, the ordinary one otherwise.

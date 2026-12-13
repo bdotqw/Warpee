@@ -26,6 +26,22 @@ local CMP_W, CMP_H, CMP_GAP = 68, 20, 8
 local MAX_WATCH = 40   -- the read stops at the first empty slot; this is only the ceiling it never climbs
 
 local pending
+-- A currency event moved the watched list since the last read. Until one does, the rows the row already
+-- holds are current, and an open has no reason to ask the client for all of them again.
+local dirty = true
+-- A full read of the watched list has been paid this session. The one unnamed CURRENCY_DISPLAY_UPDATE that
+-- the event handler takes covers the first list of a session; when a layout has already read the whole list,
+-- that event has nothing left to answer and its read would be the second one of the same open.
+local scannedLate = false
+-- The read was paid off the open frame, a beat after the world was entered (Cur:Apply). It is the same
+-- read, so it is only taken once: a tick while the window is shut has no row to update, and asking the
+-- client for the whole list on every tick of a closed window is the cost this cache exists to avoid.
+local warmed = false
+-- One read, named by the pass that asked for it.
+local function readList(why, out)
+  local rows = Cur.ReadWatched(C_CurrencyInfo, out)
+  return rows
+end
 
 ------------------------------------------------------------------------------
 -- Reading (pure: the API table is handed in)
@@ -1488,6 +1504,9 @@ end
 function Cur:Measure(size, gap, gridW, cols)
   local B = ns.Bags
   if not self.frame then return 0 end
+  -- The client's watched list is read only when a currency event has moved it. Every open used to read it
+  -- again -- the row's OnShow asks for a pass -- and that read landed a beat after the window was up, after
+  -- the paint the player is waiting on had already finished.
   self.cols = math.max(1, math.floor(tonumber(cols) or 1))
   self.gridW = gridW
   self.dir = Cur.Dir()
@@ -1495,8 +1514,29 @@ function Cur:Measure(size, gap, gridW, cols)
   -- The style decides the size: an icon cell is a picture, a compact chip has its own fixed measure.
   if not self.cmp then size = cellSize(size) end
   self.size, self.gap = size, gap
-  local rows = Cur.ReadWatched(C_CurrencyInfo, self.rows or {})
+  -- A hidden band has no height to give and no counts to keep: with the strip switched off the read is
+  -- pure cost, and it was paid on every layout anyway.
+  if B and B.curStrip == false then
+    self.sig = nil
+    return 0
+  end
+  -- A layout sizes the band from the rows it already holds: the watched list moves only through the
+  -- hooked setters, the named ticks and the world entry, and each of those marks the cache dirty. The read
+  -- is paid once, not on every layout (a cold open ran two).
+  local rows
+  if dirty or not self.rows or self.ci ~= C_CurrencyInfo then
+    rows = readList("layout", self.rows or {})
+    self.ci = C_CurrencyInfo
+    self.readAt = GetTime and GetTime() or nil
+    scannedLate = true
+    dirty = false
+  else
+    rows = self.rows
+  end
   self.rows = rows
+  -- These rows are current as of now: the pass the open request runs a beat later can repaint from them
+  -- instead of asking the client for the whole list a second time.
+  dirty = false
   if B and B.curStrip == false then
     self.sig = nil
     return 0
@@ -1581,14 +1621,39 @@ function Cur:Place(frame, x, top, size, gap, light)
     plus:Hide()
   end
   for i = #rows + 1, #(self.chips or {}) do self.chips[i]:Hide() end
+  self.hidden = nil
   self.placed = true
 end
 
+-- Everything a chip shows, in one string: the size and style it was drawn for, and the id and count of
+-- every seated currency. The style generation covers a theme, a font or a size change that moved the colours
+-- without moving a count.
+function Cur:paintKey()
+  local B = ns.Bags
+  local rows = self.rows or {}
+  local k = { tostring(self.size), self.cmp and "c" or "i", tostring(self.dir),
+              tostring(B and B.styleGen or 0), tostring(#rows), tostring(self.dragId) }
+  for i = 1, #rows do
+    local r = rows[i]
+    local c = self.chips and self.chips[i]
+    -- A cell under the pointer is drawn in the accent ink: the hover is part of the picture, so a pointer
+    -- that left has a paint owed to it even when no count moved.
+    local hot = (c and c.IsMouseOver and c:IsMouseOver()) and "h" or "-"
+    k[#k + 1] = tostring(r.id) .. ":" .. tostring(r.q) .. hot
+  end
+  return table.concat(k, "|")
+end
+
 -- Repaints the seated cells for their counts alone, without moving anything. Called when the set of
--- tracked currencies did not change, so the window needs no resize.
+-- tracked currencies did not change, so the window needs no resize. The open asks for this pass every time
+-- the window comes back, and a row nothing has touched since its last paint is left alone: the pass then
+-- costs one string and no texture or text writes.
 function Cur:Repaint()
   local size = self.size
   if not size or not self.chips then return end
+  local key = self:paintKey()
+  if key == self.paintedKey then return end
+  self.paintedKey = key
   for i = 1, #(self.rows or {}) do
     local c = self.chips[i]
     if c then paintCell(self, c, self.rows[i], size) end
@@ -1620,7 +1685,28 @@ function Cur:Hide()
   -- leave a lit plus waiting for the next time the row opens. The switch also stops the lit watch.
   if self.plus then self.plus:Hide(); self:LightDoor(false) end
   if self.dropMark then self.dropMark:Hide() end
-  self.placed = nil
+  -- The seats stay: the chips are only hidden with the window. Clearing `placed` forced a full layout --
+  -- and a fresh read of the whole watched list -- every time the window came back.
+  self.hidden = true
+end
+
+-- Puts the row back after the window hid it, with every chip on the seat the last layout gave it. No
+-- measuring, no client reads: the counts are repainted after this.
+function Cur:Reveal()
+  local rows = self.rows or {}
+  for i = 1, #rows do
+    local c = (self.chips or {})[i]
+    if c then c:Show() end
+  end
+  for i = #rows + 1, #(self.chips or {}) do
+    if self.chips[i] then self.chips[i]:Hide() end
+  end
+  if self.plus then
+    if #rows > 0 then self.plus:Show() else self.plus:Hide() end
+    self:LightDoor(false)
+  end
+  self.hidden = nil
+  self.placed = true
 end
 
 -- Attach: the window hands the row its frame once (from the bags build), and the row reads the window's
@@ -1640,6 +1726,18 @@ end
 ------------------------------------------------------------------------------
 -- CURRENCY_DISPLAY_UPDATE arrives in bursts (one per currency on entering the world, several per change),
 -- so the read is coalesced behind one timer: the flag means "a pass is already coming".
+-- The rows are a cache of the client's watched list. Anything that can move the list itself calls this
+-- before the next layout.
+function Cur:Invalidate()
+  dirty = true
+end
+
+-- Whether the rows in hand still answer the client's list: a currency event since the last read says they may
+-- not. A reader that wants to borrow them (the picker) asks this instead of paying a read of its own.
+function Cur:IsCurrent()
+  return not dirty
+end
+
 function Cur:Request()
   if pending then return end
   pending = true
@@ -1652,15 +1750,40 @@ end
 function Cur:Apply(force)
   local B = self.bags
   if B and B.frame and B.frame:IsShown() then
-    local fresh = Cur.ReadWatched(C_CurrencyInfo, {})
+    -- A foreign snapshot draws another character's bags, and this row is the client's list for the character
+    -- logged in: it has no place under that grid, which is why the layout measures it at zero (Bags:CurrencyMeasure).
+    -- Measuring is not enough on its own. A pass that never reaches the measurement -- a marker switch
+    -- repainting the window calls Apply, not Layout -- fell to the repaint arm below and revealed the row with
+    -- the seats a live layout had given it, so another character's snapshot showed this character's coins.
+    if B.snap then
+      if not self.hidden then self:Hide() end
+      return
+    end
+    local on = B.curStrip ~= false
+    local fresh
+    if not on then
+      -- The strip is off: no cell on screen reads a count, so the client is not asked for the list. The
+      -- pass still runs for the header -- the first untracked currency can appear while the strip is away.
+      fresh = self.rows or {}
+    elseif force or dirty or not self.rows or self.ci ~= C_CurrencyInfo then
+      fresh = Cur.ReadWatched(C_CurrencyInfo, {})
+      self.readAt = GetTime and GetTime() or nil
+      scannedLate = true
+      self.ci = C_CurrencyInfo
+      dirty = false
+    else
+      fresh = self.rows
+    end
+    -- The fresh rows are the row's cache from here on, so a layout running below reads these, not the
+    -- ones it replaced.
+    self.rows = fresh
     -- Only a change in how many are tracked moves the row's height, so only that asks the window to
     -- rebuild. A hidden row (curStrip off) has no height to move: it stays a repaint even though its
     -- count reads as nil, rather than asking for a full layout on every open through the OnShow request.
-    local on = B.curStrip ~= false
     if force or (on and (#fresh ~= (self.sig or -1) or not self.placed)) then
       B:Layout()
     else
-      self.rows = fresh
+      if on and self.hidden then self:Reveal() end
       Cur.Sort(self.rows)
       self:Repaint()
       -- The first untracked currency can reveal the header button without adding a watched row.
@@ -1670,6 +1793,24 @@ function Cur:Apply(force)
     -- whole tail down a seat) or a new count: re-own its tip for what it carries now, so the removed
     -- coin's lines cannot hang over the next currency.
     Cur:RefreshTip()
+  elseif not warmed and ns.Bags and ns.Bags.curStrip ~= false
+      and (dirty or not self.rows or self.ci ~= C_CurrencyInfo) then
+    -- The first read of the watched list in a session is the most expensive read the band pays, and until now
+    -- it landed on the first open: the band under the grid is measured by the layout, and the layout is the
+    -- first thing
+    -- that ever asks. Nothing in the read belongs to the window -- it is the client's own tracking list -- so
+    -- it is paid here instead, a beat after the world is entered, with no window waiting on it. Reads once:
+    -- `warmed` keeps a closed window from paying a read for every currency tick. An empty answer is not
+    -- adopted -- the client may not have the list yet -- and the open is then the safer place for the read.
+    -- scannedLate is deliberately left alone: a late unnamed update still marks the rows dirty, and the open
+    -- reads again rather than drawing a list the client had not finished filling.
+    warmed = true
+    local rows = Cur.ReadWatched(C_CurrencyInfo, self.rows or {})
+    if #rows > 0 then
+      self.rows, self.ci = rows, C_CurrencyInfo
+      self.readAt = GetTime and GetTime() or nil
+      dirty = false
+    end
   end
   if ns.CurPicker then ns.CurPicker:Refresh() end
 end
@@ -1677,17 +1818,59 @@ end
 local ev = CreateFrame("Frame")
 ev:RegisterEvent("CURRENCY_DISPLAY_UPDATE")
 ev:RegisterEvent("PLAYER_ENTERING_WORLD")
-ev:SetScript("OnEvent", function() Cur:Request() end)
+ev:SetScript("OnEvent", function(_, event, currencyType)
+  -- The client names the currency. When it is already on the row, only that one count is asked for and
+  -- written in -- the same single read a bag cache takes. The event's own quantity is not used: it is wrong
+  -- for some currencies (Conquest), and one GetCurrencyInfo is far cheaper than the whole watched list.
+  if event == "CURRENCY_DISPLAY_UPDATE" then
+    if currencyType then
+      local rows = Cur.rows or {}
+      for i = 1, #rows do
+        if rows[i].id == currencyType then
+          local info = C_CurrencyInfo and C_CurrencyInfo.GetCurrencyInfo
+            and C_CurrencyInfo.GetCurrencyInfo(currencyType)
+          if info and info.quantity then rows[i].q = info.quantity end
+          if Cur.frame and Cur.frame:IsShown() then Cur:Repaint() end
+          return
+        end
+      end
+      -- A currency the row does not seat is a tick of something untracked: it cannot move a count on the
+      -- row, and a fresh pin reaches this module through the hooked setters, so nothing is read for it.
+      return
+    end
+    -- An unnamed pass says nothing about which row moved. One full read per session covers the first
+    -- one; after that the named ticks and the hooked setters keep the row true.
+    if scannedLate then return end
+    scannedLate = true
+    dirty = true
+    Cur:Request()
+    return
+  end
+  dirty = true
+  Cur:Request()
+end)
 
--- The tracking flag has no event: the client tells no one when "show in backpack" flips, anywhere it
--- flips from. So the flip itself is watched instead -- a secure hook on the two setters fires whether
--- the character tab, a shift-click or our own tick moved it, and the repaint folds into the same pass.
-if hooksecurefunc and C_CurrencyInfo then
+-- The tracking flag has no event of its own. The C setters are too broad a place to watch: the client
+-- calls them itself while it refreshes the backpack list, so every such call marked the row dirty and the
+-- next open read the whole list again. The UI's own callback fires only when the player moves a pin;
+-- on a client without it, the setters are watched the old way.
+local function watchTracking()
+  dirty = true
+  Cur:Request()
+end
+local watchedCallback = false
+if EventRegistry and EventRegistry.RegisterCallback then
+  local ok = pcall(function()
+    EventRegistry:RegisterCallback("TokenFrame.OnTokenWatchChanged", watchTracking)
+  end)
+  watchedCallback = ok
+end
+if not watchedCallback and hooksecurefunc and C_CurrencyInfo then
   if C_CurrencyInfo.SetCurrencyBackpackByID then
-    hooksecurefunc(C_CurrencyInfo, "SetCurrencyBackpackByID", function() Cur:Request() end)
+    hooksecurefunc(C_CurrencyInfo, "SetCurrencyBackpackByID", watchTracking)
   end
   if C_CurrencyInfo.SetCurrencyBackpack then
-    hooksecurefunc(C_CurrencyInfo, "SetCurrencyBackpack", function() Cur:Request() end)
+    hooksecurefunc(C_CurrencyInfo, "SetCurrencyBackpack", watchTracking)
   end
 end
 

@@ -416,6 +416,22 @@ function ns.SyncNewItem(b)
   ns.MarkNewItem(b, b.wpeBagID, slot, info and info.quality)
 end
 
+-- Where the marker in Items > Markers decides a rank: armor, weapons, and the profession equipment. Everything
+-- else keeps the rank the game gives it -- a crafted reagent wears one, and it is not the marker's to take.
+-- "Non-equip" is a slot value as well: every consumable, gem and reagent carries INVTYPE_NON_EQUIP_IGNORE, so a
+-- slot name on its own is not equipment (see ns.GearLink in Items/ItemRules.lua).
+local function rankSlotGear(classGear, equipLoc, classID)
+  if classGear then return true end
+  if type(equipLoc) == "string" and equipLoc ~= "" then
+    if equipLoc:find("PROFESSION", 1, true) or equipLoc == "INVTYPE_COOKING_TOOL" then return true end
+  end
+  -- A profession tool names its slot on one read and comes back empty on another, and the class the client files
+  -- it under says the same thing then (see professionGear in Items/ItemRules.lua). A reagent is another class,
+  -- so it never takes this branch.
+  local P = Enum and Enum.ItemClass and Enum.ItemClass.Profession
+  return (P ~= nil and classID == P) and true or false
+end
+
 local function tierAtlas(t)
   local a = t and t.GetAtlas and t:GetAtlas()
   return (a and a:lower():find("quality%-.*tier%d")) and true or false
@@ -496,6 +512,22 @@ local function tierDrop(b, src)
   b.wpeTierShown = nil
 end
 
+-- Puts the rank of one cell down when the marker in Items > Markers does not ask for one. The flag handed to
+-- the quality call is not enough on its own: the game leaves its own atlas standing on the textures when the
+-- cell moves to another piece, and a box opened on another character after the marker was put out kept the
+-- rhombus -- and no later flip of the marker took it away, since the cell's own stamp already said "seen".
+-- Only the textures that carry a tier atlas are touched: the neighbours in the list hold overlays that are
+-- nothing to do with the rank.
+function ns.TierClear(b)
+  if not b then return end
+  for i = 1, #TIER_KEYS do
+    local t = b[TIER_KEYS[i]]
+    if t and t.IsShown and t:IsShown() and tierAtlas(t) then t:Hide() end
+  end
+  if b.wpeTier then b.wpeTier:Hide() end
+  b.wpeTierShown = nil
+end
+
 -- The professions window opening or closing shows and hides the game's rhombus on its own, on a pass
 -- of ours that never runs, so the texture is watched for both directions rather than for the pass.
 local function tierHook(t)
@@ -572,7 +604,47 @@ function ns.SetSlotBorder(b, r, g, bl, a)
   b.bL:SetColorTexture(r, g, bl, a); b.bR:SetColorTexture(r, g, bl, a)
 end
 
+-- The ring on the cell's own four edge lines. Those sit on the very edge already (RING_INSET is 0); while
+-- a ring stands they grow from the slot's one pixel to the ring's width, and go back when it leaves. The
+-- eight textures the old path created per cell -- four colour lines and four dark keylines -- are not made
+-- at all: their creation was about half of a cold open.
+local function edgeRingWidth(b)
+  return ns.PX(b.ringFrame or b, ns.Bags.borderWidth or RING_WIDTH)
+end
+local function edgeRingThickness(b, px)
+  b.bT:SetHeight(px); b.bB:SetHeight(px)
+  b.bL:SetWidth(px);  b.bR:SetWidth(px)
+  b.edgeW = px
+end
+local function edgeRarityRing(b, r, g, bl, a)
+  if not r then
+    if b.edgeRing then
+      b.edgeRing = nil
+      edgeRingThickness(b, ns.PX(b.ringFrame or b, 1))
+      -- The colour it wore before the ring took the lines: the empty line on a grid cell, nothing on a
+      -- guild-bank button. The paint has usually written that colour already, so this is the same write.
+      local base = b.edgeBase
+      if base then ns.SetSlotBorder(b, base[1], base[2], base[3], base[4]) end
+    end
+    b.ringOn = false
+    return
+  end
+  a = a or 1
+  local ra = (b.searchMiss or b.bagMiss) and ns.BADGE_DIM or a
+  if not b.edgeRing then
+    b.edgeBase = { b.edgeR or 0, b.edgeG or 0, b.edgeB or 0, b.edgeA or 0 }
+    b.edgeRing = true
+  end
+  local px = edgeRingWidth(b)
+  if b.edgeW ~= px then edgeRingThickness(b, px) end
+  ns.SetSlotBorder(b, r, g, bl, ra)
+  b.ringOn, b.ringR, b.ringG, b.ringB, b.ringA = true, r, g, bl, a
+end
+
 function ns.SetRarityRing(b, r, g, bl, a)
+  -- Every cell this addon builds, and every button it dresses with BadgeFurniture, has the four edge lines.
+  -- The texture path below stays for a button that somehow has none.
+  if b.bT and b.bB and b.bL and b.bR then return edgeRarityRing(b, r, g, bl, a) end
   if not r then
     if b.ringOn == false and not b.kOn then b.ringOn = false; return end
     b.ringOn = false
@@ -1359,7 +1431,7 @@ function ns.ApplyBadge(b, key)
   if key == "sell" then bg = b.sellBg elseif key == "junk" then bg = b.junkBg end
   local lk = (key == "sell") and b.sellLock
   -- ns.BlockGen is not in here: it is bumped on every pass, so a signature that carried it would differ every
-  -- time and the dress would run as before -- which is exactly how the first cut of this measured no faster.
+  -- time and the dress would run as before -- which is exactly how the first cut of this changed nothing.
   local sig = ("%s|%.0f|%.0f|%s|%s|%s|%s|%s"):format(pt, px, py, tostring(size), sub,
     g.on and "1" or "0", dimDress and "1" or "0", tostring(cell or 0))
   local sigs = b.wpeBadgeSig
@@ -2122,17 +2194,19 @@ function ns.UpdateItemButton(b)
   local locked = (info and info.isLocked) and true or false
   -- The red edge is part of what a cell wears, so its verdict belongs in the key compared below. A verdict
   -- that lands while the window is shut used to be answered by dropping every link in the pool, and the next
-  -- open then repainted the whole window (41 cells, thirteen milliseconds) for one changed ring. A cell painted
+  -- open then repainted the whole window for one changed ring. A cell painted
   -- from a record is not a live slot: the container may hold nothing there or another item entirely, so asking
   -- it would answer about the wrong piece -- which is why a whole snapshot of another character wore no rings at
   -- all. The record's own verdict through the same function is what the ring means.
   -- The reader is the expensive half of this line: it asks the client what the piece is, before it can even
   -- look the answer up. A cell that already holds a final answer for this link and this generation keeps it,
-  -- and asks again only when the piece under it changes or the answers are dropped wholesale (a level, a
-  -- reputation, a spec, an item's data landing -- all of them move ns.VerdictGen). An answer that is still
-  -- waiting its turn is not kept: nothing bumps a generation when it lands, so the cell has to ask again.
+  -- and asks again only when the piece under it changes, the answers are dropped wholesale (a level, a
+  -- reputation, a spec -- all of them move ns.VerdictGen), or this link's own answer was dropped (an item's
+  -- data landing moves only that link's number). An answer that is still waiting its turn is not kept: nothing
+  -- bumps a generation when it lands, so the cell has to ask again.
   local hl = info and info.hyperlink
   local gen = ns.VerdictGen or 0
+  local lgen = (hl and ns.VerdictGenFor and ns.VerdictGenFor(hl)) or 0
   local unusable = false
   -- The setting is the ring's own switch, so with it off the reader is not called at all: it asks the client
   -- what the piece is before it can look an answer up, and an answer nothing on screen can show is work for
@@ -2141,7 +2215,7 @@ function ns.UpdateItemButton(b)
   -- cell is
   -- painted again the moment it is clicked and the rings appear or go with it.
   if hl and ns.Bags and ns.Bags.unusableBorder then
-    if b.wpeUnusableLink == hl and b.wpeUnusableGen == gen then
+    if b.wpeUnusableLink == hl and b.wpeUnusableGen == gen and (b.wpeUnusableLinkGen or 0) == lgen then
       unusable = b.wpeUnusable and true or false
     else
       local liveLink = (C_Container and C_Container.GetContainerItemLink)
@@ -2159,15 +2233,14 @@ function ns.UpdateItemButton(b)
         settled = can ~= nil
         unusable = can == false
       end
-      if settled then b.wpeUnusableLink, b.wpeUnusableGen = hl, gen end
+      if settled then b.wpeUnusableLink, b.wpeUnusableGen, b.wpeUnusableLinkGen = hl, gen, lgen end
     end
   end
   -- Which fact moved, when one did: the guard is the whole of the reuse, and a pass that repaints every cell
-  -- is answering one of these questions wrong rather than being slow. The profiler keeps the tally (see
-  -- the guard, not the clock).
+  -- is answering one of these questions wrong rather than being slow.
   -- A link that moved is three different stories, and they point at three different fixes: the cell was never
   -- painted (no link yet), it stood for an empty slot (false), or it held another piece and the layout handed
-  -- it a new one. Counted apart, the report says which of them the whole open is paying for.
+  -- it a new one.
   local why
   if b.link ~= link then
     -- A cell whose link was cleared but whose picture is the one this pass would draw is left alone: the clear
@@ -2189,6 +2262,14 @@ function ns.UpdateItemButton(b)
     elseif b.wpeBound ~= bound then why = "bound"
     elseif b.wpeItemLocked ~= locked then why = "lock"
     elseif b.wpeUnusable ~= unusable then why = "verdict"
+    elseif unusable and not (b.ringOn and b.ringR == RED_FONT_COLOR.r
+                             and b.ringG == RED_FONT_COLOR.g
+                             and b.ringB == RED_FONT_COLOR.b) then
+      -- The verdict is a no but the cell is not wearing the red: a draw after the paint took the ring back
+      -- (a quality ring stamped on the cell, a cell handed back by the pool), and the guard would keep it in
+      -- its quality colour until the player touched the piece. The ring is what the player reads, so a ring
+      -- that disagrees with the verdict is a reason to draw the cell again.
+      why = "verdict"
     elseif b.meta and b.meta.isGear and b.wpeSetEpoch ~= Sets.epoch then why = "outfit"
     end
   end
@@ -2217,7 +2298,7 @@ function ns.UpdateItemButton(b)
     -- always, so a nil here meant a re-empty cell never took the early return and repainted every pass. The
     -- verdict is kept the same way, for the same reason: an empty slot wears no red edge.
     b.wpeItemLocked = false
-    b.wpeUnusable, b.wpeUnusableLink, b.wpeUnusableGen = false, nil, nil
+    b.wpeUnusable, b.wpeUnusableLink, b.wpeUnusableGen, b.wpeUnusableLinkGen = false, nil, nil, nil
     SetItemButtonTexture(b, nil)
     ns.ClearCellIcon(b)
     SetItemButtonCount(b, 0)
@@ -2324,12 +2405,12 @@ function ns.UpdateItemButton(b)
   -- The rank the game draws is the button's own overlay, and the professions window is its switch: a crafted
   -- piece carries the rhombus only while that window stands. Its item button has a flag that outranks the
   -- window -- the profession UI itself uses it where a rank has to stay up -- and the quality call below
-  -- spends it. So the answer is handed down here, before that call: gear follows the marker in Items >
-  -- Markers, and a consumable or a reagent keeps the rank on whether the marker is ticked or not, which is
-  -- the look those cells have always had. Profession equipment is gear on an equip location even when it is
-  -- not filed under Armor or Weapon.
-  local gear = isGear or (iEquipLoc and iEquipLoc ~= "")
-  b.alwaysShowProfessionsQuality = (not gear) or (ns.Bags.craftTier and true or false)
+  -- spends it. So the answer is handed down here, before that call: armor, weapons and the profession
+  -- equipment follow the marker in Items > Markers, and everything else -- a consumable, a reagent, a
+  -- material a profession crafts -- keeps the rank on whether the marker is ticked or not, which is the look
+  -- those cells have always had.
+  local rankGear = rankSlotGear(isGear, iEquipLoc, iClassID)
+  b.alwaysShowProfessionsQuality = (not rankGear) or (ns.Bags.craftTier and true or false)
   SetItemButtonQuality(b, info and info.quality, hl, false, info and info.isBound)
   ns.FitOverlays(b)
   ns.ApplyIconZoom(b)
@@ -2480,15 +2561,17 @@ local function ringSavedCell(cell, mode, key, whoClass, whoLvl, own, sig)
   -- or it would wear the answer for whatever stood there before. And it belongs to a class and a level: a
   -- level gained since the cell was painted changes the answer for the very same link, so the stamp is part
   -- of the question, not only the link. And it belongs to the answers the readers hold: the item's data
-  -- landing drops the verdicts taken before the client described it and moves VerdictGen, and a cell that kept
-  -- the old answer kept a guess -- a warlock-only cloth piece read "yes" on its type alone while the data was
-  -- cold, and stayed unringed for the hunter after the client knew it, until the box was closed and opened.
+  -- landing drops the verdicts taken before the client described it and moves that link's number, and a cell
+  -- that kept the old answer kept a guess -- a warlock-only cloth piece read "yes" on its type alone while the
+  -- data was cold, and stayed unringed for the hunter after the client knew it, until the box was closed and
+  -- opened.
   local gen = ns.VerdictGen or 0
+  local lgen = (ns.VerdictGenFor and ns.VerdictGenFor(cell.link)) or 0
   if canUse == nil or cell.wpeSnapFor ~= cell.link or cell.wpeSnapWho ~= sig
-     or cell.wpeSnapGen ~= gen then
+     or cell.wpeSnapGen ~= gen or (cell.wpeSnapLinkGen or 0) ~= lgen then
     canUse = ns.SnapshotCanUse and ns.SnapshotCanUse(cell.link, whoClass, whoLvl, own)
     cell.wpeSnapFor, cell.wpeSnapWho, cell.wpeCU, cell.wpeCanUse = cell.link, sig, canUse, canUse
-    cell.wpeSnapGen = gen
+    cell.wpeSnapGen, cell.wpeSnapLinkGen = gen, lgen
     -- The whole paint key, not just the verdict: the layout's own paint compares link, count and answer, and
     -- a cell missing its count looked like one never drawn -- it was redrawn, the quality ring came back over
     -- the red, and this pass put the red back, which is a ring flickering.
@@ -2499,12 +2582,17 @@ local function ringSavedCell(cell, mode, key, whoClass, whoLvl, own, sig)
     end
   end
   if canUse == nil then return "left" end
+  -- A kind the ring is not judged for at all: settled, and never red. Not "left": that is what kept this
+  -- window's ring pass coming back to it.
+  if canUse == ns.NotCandidate then return nil end
   if canUse == false then
-    -- Always, not only when the stamp says this cell was already ringed: a cell handed back by the pool keeps
-    -- whatever ring it wore, and a pass that trusts its own stamp leaves a quality ring on a piece that is
-    -- owed a red one. Re-setting the same ring costs nothing.
-    local R = RED_FONT_COLOR
-    ns.SetRarityRing(cell, R.r, R.g, R.b, 1)
+    -- The ring is what decides, not the stamp: a cell handed back by the pool keeps whatever ring it wore, and
+    -- a pass that trusts its own stamp leaves a quality ring on a piece that is owed a red one. A cell already
+    -- wearing exactly this red is left alone: writing it again changes nothing the player sees.
+    if not ringIsRed(cell) then
+      local R = RED_FONT_COLOR
+      ns.SetRarityRing(cell, R.r, R.g, R.b, 1)
+    end
     cell.wpeSnapRed = cell.link
     return "drawn"
   end
@@ -2533,6 +2621,16 @@ end
 function ns.SnapRingFill()
   local B = ns.Bags
   if not (B and B.byKey and B.snap) then return 0 end
+  -- The border's switch is the only reason this pass exists: with it off no cell is owed a red one, and
+  -- walking the box to decide one would be the very work the switch was turned off to stop.
+  if not B.unusableBorder then return 0 end
+  -- A box that is not on screen is not something the player is reading, and its cells keep the rings they were
+  -- drawn with: the hook at the end of the layout asks for this pass again when the window comes back. Walking
+  -- it while shut is what an arriving item used to pay for -- every load event asks for the pass, and a snapshot
+  -- looked at once stays the loaded box for the rest of the session, because Bags.snap is not cleared on close
+  -- (only a /reload empties it, which is why the spikes went away after one). The bank's saved box has had this
+  -- gate since its own spike; this is the same gate, and it is the same reason.
+  if not (B.frame and B.frame:IsShown()) then return 0 end
   local mode = (ns.Vault and ns.Vault.LastMode and ns.Vault:LastMode()) or "bags"
   local whoClass, whoLvl, own = snapViewer()
   local sig = tostring(whoClass) .. "|" .. tostring(whoLvl) .. "|" .. tostring(own)
@@ -2544,6 +2642,47 @@ function ns.SnapRingFill()
   return left
 end
 
+-- The bags' live ring pass, the bank's own (ns.BankRingFill) written across the pool the bags draw: a cell
+-- the paint left in its quality colour is corrected here when the verdict says no, and a red the answer has
+-- since taken back goes through the cell's own paint. Only the four edge lines are touched -- no redraw, no
+-- flicker -- and the pass is cheap: an answer already taken is a cache lookup. Without it a verdict that
+-- landed after the paint kept the cell in its quality colour until the player touched the piece.
+function ns.BagsRingFill()
+  local B = ns.Bags
+  if not (B and B.pool and B.frame and B.frame:IsShown() and not B.snap
+          and B.unusableBorder) then return 0 end
+  local R = RED_FONT_COLOR
+  local painted, left = 0, 0
+  for i = 1, #B.pool do
+    local b = B.pool[i]
+    if b and b.link and b.holder and b.holder:IsShown() and b.wpeBagID and b.GetID then
+      -- A settled answer is a cache lookup: the ring pass uses it and never asks the client again for a
+      -- cell whose verdict is known. Only a link with no answer is read, and only it keeps the pass coming
+      -- back -- the whole point of the settle beat.
+      local want = ns.SettledVerdict and ns.SettledVerdict(b.link)
+      if want == nil then
+        local bag, slot = b.wpeBagID, b:GetID()
+        want = (slot and ns.IsItemUnusable(bag, slot, b.link)) and true or false
+        if ns.VerdictSettled and not ns.VerdictSettled(b.link) then left = left + 1 end
+      end
+      local red = (b.ringOn and b.ringR == R.r and b.ringG == R.g and b.ringB == R.b) and true or false
+      if want and not red then
+        ns.SetRarityRing(b, R.r, R.g, R.b, 1)
+        b.wpeLiveRed = b.link
+        painted = painted + 1
+      elseif red and not want and b.wpeLiveRed == b.link then
+        -- Ours to take back: the answer moved from no to yes, and the paint that would draw the quality ring
+        -- ran before it changed. The red has no other owner, so the cell goes back through its own paint once.
+        b.wpeLiveRed = nil
+        b.link = nil
+        ns.UpdateItemButton(b)
+        painted = painted + 1
+      end
+    end
+  end
+  return painted, left
+end
+
 -- The bank's own saved box: the same question asked of the cells the bank laid out, per state (character bank
 -- and warband), each with its own pool, byKey and mode. Covered here because this window painted those cells
 -- and nothing asked them again when the client had not described the item at paint time. Not a repaint: only
@@ -2552,14 +2691,18 @@ end
 function ns.BankRingFill()
   local K = ns.Bank
   local st = K and K.cur
-  if not (K and not K.snap and st and st.live and ns.Bags.unusableBorder) then return 0 end
+  if not (st and st.live and not K.snap and K.frame and K.frame:IsShown() and ns.Bags.unusableBorder) then return 0 end
   local R = RED_FONT_COLOR
-  local painted = 0
+  local painted, left = 0, 0
   for i = 1, (st.shown or 0) do
     local b = st.live[i]
     if b and b.link and b.holder and b.holder:IsShown() and b.wpeBagID then
-      local bag, slot = b.wpeBagID, b.GetID and b:GetID()
-      local want = (bag and slot and ns.IsItemUnusable(bag, slot, b.link)) and true or false
+      local want = ns.SettledVerdict and ns.SettledVerdict(b.link)
+      if want == nil then
+        local bag, slot = b.wpeBagID, b.GetID and b:GetID()
+        want = (bag and slot and ns.IsItemUnusable(bag, slot, b.link)) and true or false
+        if ns.VerdictSettled and not ns.VerdictSettled(b.link) then left = left + 1 end
+      end
       local red = (b.ringOn and b.ringR == R.r and b.ringG == R.g and b.ringB == R.b) and true or false
       if want and not red then
         ns.SetRarityRing(b, R.r, R.g, R.b, 1)
@@ -2575,13 +2718,16 @@ function ns.BankRingFill()
       end
     end
   end
-  return painted
+  return painted, left
 end
 
 function ns.BankSnapRingFill()
   local K = ns.Bank
   local st = K and K.cur
-  if not (K and K.snap and st and st.byKey and st.mode) then return 0 end
+  if not (st and st.byKey and st.mode and K.snap and K.frame and K.frame:IsShown()) then return 0 end
+  -- One switch for both windows (Items > Markers), and the same reason as the bags' pass: off means no red
+  -- is owed, so the box is not walked at all.
+  if not (ns.Bags and ns.Bags.unusableBorder) then return 0 end
   local whoClass, whoLvl, own = snapViewer()
   local sig = tostring(whoClass) .. "|" .. tostring(whoLvl) .. "|" .. tostring(own)
   local painted, left = 0, 0
@@ -2597,8 +2743,12 @@ end
 
 -- Cells the client had not described when the box was drawn: the layout runs again a few times, since the item's
 -- data can land between two passes, and stops once nothing is left unanswered.
-local snapRingQ, snapRingTries
+local snapRingQ, snapRingTries, snapRingSeen
 function ns.SnapRingSoon()
+  -- The border's switch is the only reason the beat exists. With it off no cell is waiting for an answer, so
+  -- the arm is not taken at all -- an item's data landing would otherwise start a chain of timers that each
+  -- walk nothing until the chain runs out.
+  if ns.Bags and not ns.Bags.unusableBorder then return end
   if snapRingQ then return end
   snapRingQ = true
   C_Timer.After(0.25, function()
@@ -2606,9 +2756,85 @@ function ns.SnapRingSoon()
     -- Both boxes: only one of them can be on screen at a time, and the window that is not up answers zero.
     local left = (ns.SnapRingFill and ns.SnapRingFill() or 0)
                  + (ns.BankSnapRingFill and ns.BankSnapRingFill() or 0)
-    snapRingTries = (left > 0) and ((snapRingTries or 0) + 1) or nil
-    if left > 0 and (snapRingTries or 0) < 8 then ns.SnapRingSoon() end
+    if left == 0 then
+      snapRingTries, snapRingSeen = nil, nil
+      return
+    end
+    local prev, tries = snapRingSeen, (snapRingTries or 0) + 1
+    snapRingTries, snapRingSeen = tries, left
+    -- The chain stops when a beat brought nothing new. It used to walk the box eight times whatever happened,
+    -- and the cells that never answer -- a piece of another character's bank the client does not describe, a
+    -- plan whose tooltip carries none of the lines the ring is judged by -- kept that at eight walks per arm,
+    -- armed again by every layout and every arrival. Nothing is lost by stopping: an answer that really does
+    -- land later arrives with an item data event, and that arms a fresh chain of its own.
+    local progress = prev ~= nil and left < prev
+    if tries < 8 and (tries < 3 or progress) then
+      ns.SnapRingSoon()
+    else
+      snapRingTries, snapRingSeen = nil, nil
+    end
   end)
+end
+
+-- The rings of a window that is already drawn: a verdict that lands after the paint, a cell the verdict's
+-- link no longer matched, or a ring another draw took back. ns.BagsRingFill and ns.BankRingFill only correct
+-- the edge lines, so the pass is cheap enough for a few beats after every layout and after every late
+-- verdict -- and a warm answer is a cache lookup. Without it the cell kept its quality ring until the player
+-- touched the piece.
+--
+-- The beat is kept per window. A layout of the bags used to start the walk of the bank's pools as well, and a
+-- snapshot of the bank stays on screen after the banker goes away (View:OnBankClosed) -- so every open of the
+-- bags paid for a walk of a window that had not changed. A pass now covers only the window that asked for it;
+-- a verdict that names no cell still asks both (see ns.PaintVerdicts).
+local ringSettle = { bags = { q = false, tries = 0 }, bank = { q = false, tries = 0 } }
+local ringSettleSoon
+
+local function ringSettleRun(scope)
+  local s = ringSettle[scope]
+  if not s then return end
+  s.q = false
+  local painted, left, p, l = 0, 0
+  -- A saved box is walked by its own beat (ns.SnapRingSoon), armed by the paint that found a cell unanswered
+  -- and by every item data arrival. This beat walking it as well is what an idle account bank paid for twice
+  -- over: eight walks of a box of hundreds of cells in one second -- one chain from each -- with nothing being
+  -- done and every ring already drawn. The settle beat is for the live grids, whose verdicts
+  -- land from the reader; a saved box has nothing to ask a reader that SnapRingSoon does not.
+  local K, B = ns.Bank, ns.Bags
+  if scope == "bank" then
+    if ns.BankRingFill then p, l = ns.BankRingFill(); painted, left = painted + (p or 0), left + (l or 0) end
+    if ns.BankSnapRingFill and not (K and K.snap) then left = left + (ns.BankSnapRingFill() or 0) end
+  else
+    if ns.BagsRingFill then p, l = ns.BagsRingFill(); painted, left = painted + (p or 0), left + (l or 0) end
+    if ns.SnapRingFill and not (B and B.snap) then left = left + (ns.SnapRingFill() or 0) end
+  end
+  s.tries = s.tries + 1
+  -- A pass that corrected nothing and left no link unanswered has nothing to do on the next beat. The
+  -- ticks existed for late item data, and a late verdict asks for this pass again itself
+  -- (ns.PaintVerdicts). Eight walks of the window's pools after every layout is what a window that sat still
+  -- was paying for.
+  if (painted == 0 and left == 0) or s.tries >= 8 then
+    s.tries = 0
+  else
+    ringSettleSoon(scope)
+  end
+end
+
+ringSettleSoon = function(scope)
+  local s = ringSettle[scope]
+  if not s or s.q then return end
+  s.q = true
+  C_Timer.After(0.25, function() ringSettleRun(scope) end)
+end
+
+-- A scope is one window ("bags" or "bank"). No scope means the answers can belong to either one -- a verdict
+-- arriving from the reader names no window -- so both are asked.
+function ns.RingSettleSoon(scope)
+  if scope == "bags" or scope == "bank" then
+    ringSettleSoon(scope)
+    return
+  end
+  ringSettleSoon("bags")
+  ringSettleSoon("bank")
 end
 
 function ns.PaintVaultButton(b, d, bagID, forceCount, kind)
@@ -2624,9 +2850,15 @@ function ns.PaintVaultButton(b, d, bagID, forceCount, kind)
   -- another character is shown so the player can decide what to send or keep, and the question it answers is
   -- still "could I wear this".
   local myClass, myLvl, ownBox = snapViewer()
-  local canUse = link and ns.SnapshotCanUse
-                  and ns.SnapshotCanUse(link, myClass, myLvl, ownBox)
-                  or nil
+  -- The switch in Items > Markers decides whether the question is asked at all: the ring is the only thing the
+  -- answer is for, so with the border off a saved box of two hundred cells reads nothing. The switch is part of
+  -- the paint key below as well, or a cell would keep the red it was drawn with -- the key compares the answer,
+  -- and "not asked" used to look exactly like "asked, and not answered yet".
+  local wantRed = ns.Bags.unusableBorder and true or false
+  local canUse
+  if wantRed and link and ns.SnapshotCanUse then
+    canUse = ns.SnapshotCanUse(link, myClass, myLvl, ownBox)
+  end
   -- No answer is left as no answer, deliberately. The live rule reads every red line of the tooltip broadly and
   -- would ring a worn piece whose restriction the character has already met -- the raw data keeps such a line,
   -- and keeps it red. The saved-box rule above names the evidence it uses, so an answer it does not have is a
@@ -2641,12 +2873,19 @@ function ns.PaintVaultButton(b, d, bagID, forceCount, kind)
   -- The raw answer is kept beside the key so the correction passes can tell a cell that decided "cannot use"
   -- from one that never got an answer.
   b.wpeCU = canUse
-  if canUse == nil then ns.SnapRingSoon() end
-  -- A nil answer never counts as "already drawn": it means the item's data had not landed yet, and the cell has
-  -- to be reconsidered on the next pass, which is what puts the ring on once it has.
-  if canUse ~= nil and b.link == link and b.wpeCount == count and b.wpeCanUse == canUse then
+  if canUse == nil and wantRed then ns.SnapRingSoon() end
+  -- The border's switch and the craft rank's are part of the key. Neither moves the link or the count the cell
+  -- is guarded by, and both decide what this paint draws: with the border off no red is owed, and a rank
+  -- switch lit or put out has to reach the cells already drawn.
+  local rankMark = ns.Bags.craftTier and true or false
+  -- A nil answer never counts as "already drawn" while the ring is asked for: it means the item's data had not
+  -- landed yet, and the cell has to be reconsidered on the next pass, which is what puts the ring on once it
+  -- has. With the border off there is no answer to wait for, so the cell is settled like any other.
+  if (canUse ~= nil or not wantRed) and b.link == link and b.wpeCount == count
+     and b.wpeCanUse == canUse and b.wpeRedOn == wantRed and b.wpeRankMark == rankMark then
     return b.itemName
   end
+  b.wpeRedOn, b.wpeRankMark = wantRed, rankMark
   b.link, b.wpeCount, b.wpeCanUse = link, count, canUse
   b.vaultLink = d and d.l or nil
   local q = d and d.q
@@ -2684,9 +2923,24 @@ function ns.PaintVaultButton(b, d, bagID, forceCount, kind)
   b.wpeItemLocked = nil
   if link then
     -- The link the cell's own rank is read from, written before the quality call the same way the live paint
-    -- writes it: a snapshot draws the rank of the piece it holds, not the one the cell wore before.
-    b.wpeQualityLink = link
+    -- writes it: a snapshot draws the rank of the piece it holds, not the one the cell wore before. Moving to
+    -- another link also drops what the cell has seen of the game's overlay, since the atlas standing on it now
+    -- says nothing about the piece arriving.
+    if b.wpeQualityLink ~= link then b.wpeQualityLink, b.wpeTierShown = link, nil end
+    -- The rank the game draws is the button's overlay, and the professions window is its switch: the flag
+    -- outranks that window, and the quality call below spends it. The live paint hands it down at the same
+    -- point by the same rule (ns.UpdateItemButton); a saved cell without it drew no rank for gear at all,
+    -- whichever way the marker in Items > Markers stood. The same three things answer to the marker here as
+    -- there -- armor, weapons and the profession equipment -- and a crafted reagent keeps its rank: a saved
+    -- cell that took the class alone kept its rank with the marker out, and one that took any slot name
+    -- turned a reagent's off.
+    local rankGear = rankSlotGear(gear, equipLoc, classID)
+    b.alwaysShowProfessionsQuality = (not rankGear) or (ns.Bags.craftTier and true or false)
     SetItemButtonQuality(b, q, link, false, d.b)
+    -- Gear carries its rank only while the marker asks for it, and the switch is made to win here rather than
+    -- trusted to the call above: a cell that moves between two saved boxes keeps the atlas it held, so the
+    -- rhombus stood on another character's gear with the marker out.
+    if rankGear and not rankMark then ns.TierClear(b) end
     ns.FitOverlays(b)
     ns.MarkQuestItem(b)
     ns.MarkSell(b, (C_Item.GetItemInfoInstant(link)), link)
@@ -2738,7 +2992,7 @@ function ns.PaintVaultButton(b, d, bagID, forceCount, kind)
   -- The unusable ring on a snapshot, judged for the character logged in, whichever record is on screen: the
   -- question a saved box answers here is "could I wear this". The record's own verdict is not read, since it
   -- described whoever was logged in when the capture was taken.
-  elseif ns.Bags.unusableBorder and canUse == false then
+  elseif wantRed and canUse == false then
     local R = RED_FONT_COLOR
     ns.SetRarityRing(b, R.r, R.g, R.b, 1)
     -- The ring and the stamp go together: ns.SnapRingFill/BankSnapRingFill read the stamp, and the correction
@@ -2893,6 +3147,15 @@ function ns.PaintBadgeDim(b)
   -- colored thing on a dimmed cell brighter than everything around it.
   if b.iT then
     b.iT:SetAlpha(shade); b.iB:SetAlpha(shade); b.iL:SetAlpha(shade); b.iR:SetAlpha(shade)
+  end
+  -- The ring a cell wears is on its own edge lines (see edgeRarityRing), and those live in a frame of their
+  -- own, so the button's alpha never reaches them: the shade has to be written here, exactly as it is for the
+  -- texture path above. Without this the ring kept the shade of the paint that last drew it -- a ring drawn
+  -- while a search was up stayed at BADGE_DIM after the search was cleared (the border read as gone), and a
+  -- cell dimmed after its paint kept a ring at full strength on a faded cell.
+  if b.edgeRing then
+    ns.SetSlotBorder(b, b.ringR or 0, b.ringG or 0, b.ringB or 0,
+                     (dim and ns.BADGE_DIM or 1) * (b.ringA or 1))
   end
   for i = 1, #DIMKEYS do
     local key = DIMKEYS[i]
@@ -3289,6 +3552,12 @@ local function pinStem(k)
   return (type(k) == "string" and k:match("^(.*):")) or nil
 end
 
+-- The worn half of the scan is the expensive half: an ItemLocation per slot, the item's level, the set each
+-- piece belongs to -- and the scan runs when a bag changes, which says nothing about gear. The answer is kept
+-- with the links it was taken for: a piece equipped, swapped, enchanted or upgraded changes its link, the
+-- signature moves with it, and the half is read again. A slot with no link is not read at all.
+local wornCache = { sig = false, key = {}, ilvl = {}, set = {}, byID = {}, stub = {} }
+
 -- One pass over the bags per row, filling that row's own tables: every item id, so a
 -- stackable pin finds any copy; the exact key of the copies this row actually pins, so a
 -- gear pin finds its own; and what is worn, with the item level and gear set of each piece.
@@ -3300,7 +3569,13 @@ function ns.PinScan(list, n, t)
   end
   local idBag, idSlot = tab("idBag"), tab("idSlot")
   local keyBag, keySlot = tab("keyBag"), tab("keySlot")
-  local wornKey, wornIlvl, wornSet = tab("wornKey"), tab("wornIlvl"), tab("wornSet")
+  -- Fresh tables every pass: the cached worn answer is shared by reference when nothing moved, so the tables
+  -- stored on the caller's box must not be the ones a later pass wipes.
+  local wornKey, wornIlvl, wornSet = {}, {}, {}
+  t.wornKey, t.wornIlvl, t.wornSet = wornKey, wornIlvl, wornSet
+  -- Nothing pinned: there is no question to answer, and a walk of every slot for it would be work the window
+  -- never reads. The tables above are left empty, so a list emptied by a removal cannot answer from stale keys.
+  if not n or n == 0 then return end
   local want, byKey, gear = {}, false, false
   for i = 1, (n or 0) do
     local pin = list and list[i]
@@ -3334,30 +3609,81 @@ function ns.PinScan(list, n, t)
   for _, bag in ipairs(ns.playerBags) do sweep(bag) end
   if ns.reagentBag then sweep(ns.reagentBag) end
   if not (byKey or gear) then return end
-  local get = C_Item and C_Item.GetItemLink
-  if get and ItemLocation then
-    for slot = 1, 19 do
-      local loc = ItemLocation:CreateFromEquipmentSlot(slot)
-      if loc and C_Item.DoesItemExist(loc) then
-        local link = get(loc)
-        local lvl = C_Item.GetCurrentItemLevel and C_Item.GetCurrentItemLevel(loc)
-        local id = C_Item.GetItemID and C_Item.GetItemID(loc)
-        local set = id and ns.OutfitLabel(loc, id)
-        local k = link and ns.ItemKey(link)
-        if k then
-          wornKey[k] = true
-          if lvl then wornIlvl[k] = lvl end
-          if set then wornSet[k] = set end
-          if not stubFor[k] then stubFor[k] = ns.ItemStub(link) end
-          if id then note(wornKeys, id, k) end
-        end
-        if id then
-          wornKey[tostring(id)] = true
-          if lvl then wornIlvl[tostring(id)] = lvl end
-          if set then wornSet[tostring(id)] = set end
+  local function addWorn(link, lvl, set)
+    local id = tonumber(link:match("item:(%d+)"))
+    local k = ns.ItemKey(link)
+    if k then
+      wornKey[k] = true
+      if lvl then wornIlvl[k] = lvl end
+      if set then wornSet[k] = set end
+      if not stubFor[k] then stubFor[k] = ns.ItemStub(link) end
+      if id then note(wornKeys, id, k) end
+    end
+    if id then
+      local is = tostring(id)
+      wornKey[is] = true
+      if lvl then wornIlvl[is] = lvl end
+      if set then wornSet[is] = set end
+    end
+  end
+  local inv = GetInventoryItemLink
+  if not inv then
+    -- A client without the bare link reader: the per-slot read, once per scan. Nothing is cached, since the
+    -- links were not read without a location to name them.
+    local get = C_Item and C_Item.GetItemLink
+    if get and ItemLocation then
+      for slot = 1, 19 do
+        local loc = ItemLocation:CreateFromEquipmentSlot(slot)
+        if loc and C_Item.DoesItemExist(loc) then
+          local link = get(loc)
+          if link then
+            addWorn(link,
+              C_Item.GetCurrentItemLevel and C_Item.GetCurrentItemLevel(loc),
+              ns.OutfitLabel(loc, tonumber(link:match("item:(%d+)"))))
+          end
         end
       end
     end
+    return
+  end
+  -- Read the equipment half from the links first: a slot with no link has no item to describe, so it is not
+  -- read at all, and the links are the signature of the whole answer. ItemLocation is made once and re-pointed,
+  -- not made per slot; it is the expensive object of this loop.
+  local slots, anyWorn = {}, false
+  for slot = 1, 19 do
+    local link = inv("player", slot)
+    slots[slot] = link or ""
+    if link then anyWorn = true end
+  end
+  if not anyWorn then return end
+  local sig = tostring(Sets.epoch or 0) .. "|" .. tostring(ns.Badge and ns.Badge("outfit").on)
+              .. "|" .. table.concat(slots, "|")
+  if wornCache.sig == sig then
+    wornKey, wornIlvl, wornSet = wornCache.key, wornCache.ilvl, wornCache.set
+    t.wornKey, t.wornIlvl, t.wornSet = wornKey, wornIlvl, wornSet
+    wornKeys = wornCache.byID
+    for k, stub in pairs(wornCache.stub) do
+      if not stubFor[k] then stubFor[k] = stub end
+    end
+  else
+    local loc = ItemLocation and ItemLocation.CreateEmpty and ItemLocation:CreateEmpty()
+    for slot = 1, 19 do
+      local link = slots[slot]
+      if link ~= "" then
+        local lvl, set
+        if loc then
+          loc:SetEquipmentSlot(slot)
+          lvl = C_Item.GetCurrentItemLevel and C_Item.GetCurrentItemLevel(loc)
+          set = ns.OutfitLabel(loc, tonumber(link:match("item:(%d+)")))
+        end
+        addWorn(link, lvl, set)
+      end
+    end
+    wornCache.sig = sig
+    wornCache.key, wornCache.ilvl, wornCache.set = wornKey, wornIlvl, wornSet
+    wornCache.byID = wornKeys
+    wipe(wornCache.stub)
+    for k, stub in pairs(stubFor) do wornCache.stub[k] = stub end
   end
   if not byKey then return end
   -- Second chance for a pin whose exact copy is nowhere: an upgrade, a gem or an enchant
@@ -3855,9 +4181,13 @@ snapRingEv:SetScript("OnEvent", function()
   -- one already open. The ring is set at the end of each, in the same frame, and a deferred pass covers the items
   -- whose data is still on its way.
   local function after()
-    if not B.snap then return end
-    local left = ns.SnapRingFill()
-    if left and left > 0 then ns.SnapRingSoon() end
+    if B.snap then
+      local left = ns.SnapRingFill()
+      if left and left > 0 then ns.SnapRingSoon() end
+    elseif ns.BagsRingFill then
+      ns.BagsRingFill()
+    end
+    if ns.RingSettleSoon then ns.RingSettleSoon("bags") end
   end
   if B.Layout then hooksecurefunc(B, "Layout", after) end
   if B.Resume then hooksecurefunc(B, "Resume", after) end
@@ -3876,6 +4206,7 @@ snapRingEv:SetScript("OnEvent", function()
         -- ns.BankRingFill for why the paint guard cannot answer this on its own).
         ns.BankRingFill()
       end
+      if ns.RingSettleSoon then ns.RingSettleSoon("bank") end
     end
     if K.HideUnclaimed then hooksecurefunc(K, "HideUnclaimed", afterBank) end
   end
