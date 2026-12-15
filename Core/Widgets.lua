@@ -438,6 +438,17 @@ local function cornerOffsets(angle, l, b, w, h, sw, sh)
   return l, b
 end
 
+-- The spot a record describes, as the one string the two halves of placement compare: PlaceWindow applies a
+-- record and keeps this on the frame so a pass asking for the spot the window already stands on costs nothing,
+-- and PlaceRect writes a record and keeps the same string, because a window the player just dragged *is*
+-- standing on the spot that record now holds. The two used to be written under different field names, so a drag
+-- left PlaceWindow believing the spot from login was still applied -- and a reset, or another profile asking for
+-- that same spot, was told the window was already there and never moved it.
+local function placeSig(dbKey, angle, rp, x, y)
+  return ("%s|%s|%s|%s|%s|%.1f|%.1f"):format(dbKey or "", angle or "", rp or "",
+    tostring(x), tostring(y), UIParent:GetWidth(), UIParent:GetHeight())
+end
+
 -- The rectangle a record describes, for a window that cannot be measured where it stands:
 -- the pocket is usually closed when its corner is changed, and a closed frame has no rect.
 local function recordRect(frame, rec, sw, sh)
@@ -497,6 +508,10 @@ function ns.PlaceRect(frame, dbKey, angle, l, b, fallback)
     local prev = WarpeeDB[dbKey]
     local dock = (dbKey == "pocketPos" and prev and prev.dock) or nil
     WarpeeDB[dbKey] = { p = angle, rp = angle, x = rx or x, y = ry or y, dock = dock }
+    -- The frame stands on the spot this record now names, so the placement cache is told as much: a later
+    -- PlaceWindow asking for that same spot has nothing to do, and one asking for any other -- a reset, a
+    -- profile, a corner pick -- finds the cache stale and moves the window.
+    frame.wpePlaceSig = placeSig(dbKey, angle, angle, rx or x, ry or y)
   end
   if frame.wpeBar then frame.wpeBar:Refresh() end
   ns.SnapWindowSoon(frame)
@@ -782,8 +797,7 @@ function ns.PlaceWindow(frame, dbKey, def)
   -- last applied is kept on the frame, with the screen size beside it, since a resolution change moves every
   -- window. A drag writes the new spot to the record and the frame is already there, which costs one placement
   -- the next time and none after it.
-  local sig = ("%s|%s|%s|%s|%s|%.1f|%.1f"):format(dbKey or "", angle or "", rp or "",
-    tostring(x), tostring(y), UIParent:GetWidth(), UIParent:GetHeight())
+  local sig = placeSig(dbKey, angle, rp, x, y)
   -- A frame that has no anchors is not standing at that spot, whatever the record says: a caller that
   -- cleared its points and asked again (the pocket does, on every open) would otherwise be told the window
   -- was already placed and left with nothing to place it with. The gap between the two is a window that

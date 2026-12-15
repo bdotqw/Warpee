@@ -4,6 +4,15 @@ local Theme = ns.Theme
 local Rec = {}
 ns.Recent = Rec
 Rec.slots, Rec.ghosts = {}, {}
+-- How many times the list has been cleared. Recent is not a bag: Clear empties it with no bag event, so a
+-- window that proves its picture by the bag stamp alone would keep the row as it stood. The pocket reads
+-- this figure in its layout signature, which is what turns a cleared row into a change of picture (see
+-- Windows/Pocket.lua, LayoutSig).
+Rec.listGen = 0
+-- How many times the pocket's row has been packed, its places closed up after a piece left (see Rec:Pack).
+-- The pocket proves its picture by its layout signature and not by the cells, so a row that moved has to move
+-- that figure as well -- otherwise its warm open keeps drawing the holes the pack just closed.
+Rec.orderGen = 0
 
 local MAX_SLOTS = 24
 local SETTLE = 5
@@ -240,24 +249,68 @@ local function used()
   return false
 end
 
+-- Whether the row can still draw this id, which is not the same as whether the list still keeps a cell. A
+-- cell outlives its piece: the sweep that rebuilds the seats is what drops it, and until then the paint
+-- already skips it, because a cell with no seat is not drawn anywhere (see Apply). Both windows follow the
+-- places, not the bookkeeping -- otherwise a row whose pieces were used up, sold or thrown away stands tall
+-- over nothing until the hold that covers a piece still landing runs out, which is the second or so the bags
+-- used to keep an empty band for while the pocket's had already folded.
+--
+-- The piece in hand is the exception, and both halves of it matter: while the cursor carries an item the bags
+-- read short, and a piece just put down can be in a bag the client has not announced yet -- the landing pass
+-- re-seats it. Folding between the two would dip the band for a frame under the player's hand.
+local LANDING = 0.2
+local function byHand()
+  if GetCursorInfo and GetCursorInfo() then return true end
+  return (GetTime and carriedAt and (GetTime() - carriedAt) < LANDING) and true or false
+end
+-- A slot the client has not read yet answers no seat, and its item is on its way in rather than gone: it is
+-- kept by unread until the data lands (see scanBag).
+local function seated(key)
+  return (key and (locBag[key] or unread[key])) and true or false
+end
+
+-- Whether a piece the player moved may still be on its way: the cursor carries one, or one was let go less
+-- than the carry hold ago. The bands follow the places from the first frame (see Draws), but the row's own
+-- order is not moved until this window has passed: a place that closed under a piece still landing would
+-- shuffle the row twice for one move.
+local function moving()
+  if GetCursorInfo and GetCursorInfo() then return true end
+  return (GetTime and carriedAt and (GetTime() - carriedAt) < CARRY_HOLD) and true or false
+end
+
+function Rec:Draws(id)
+  if not id then return false end
+  return byHand() or seated(id)
+end
+
+local function visible()
+  if not used() then return false end
+  if byHand() then return true end
+  for i = 1, MAX_SLOTS do
+    if seated(cells[i]) then return true end
+  end
+  return false
+end
+
 -- The band's space is decided when the window opens, and an emptied list gives it back while the window
 -- stands. A window opened with nothing to show does not spend a row on it; a window whose list is used
 -- up, sold off or dropped away loses the row there and then; and in both cases an arrival brings it back
 -- on its own. Clear is the same thing asked by hand: label and all go at once, because a row that says
 -- nothing is not a place, and the window settles around its going.
 function Rec:Armed()
-  if self.armed == nil then self.armed = used() and true or false end
+  if self.armed == nil then self.armed = visible() and true or false end
   -- An armed band whose list has emptied goes with it. Every item used, sold, mailed or dropped out of
   -- the row leaves the caption standing over nothing, and a caption over nothing says a list is there
   -- when it is not -- the same reason Clear takes the band away. The row comes back by itself the moment
   -- something new lands, exactly as it does when the window opens on an empty list.
-  -- No guard beyond the empty list itself. An earlier version also held the band up while any item was
+  -- No guard beyond the empty row itself. An earlier version also held the band up while any item was
   -- "poor", meaning a quality of zero -- which is every grey piece of junk a bag ever carries, not an
   -- unread item -- so one piece of trash anywhere kept a used-up row standing for the whole session.
-  -- The passes that could read an empty bag wrongly already decide nothing (see detect), so the list is
-  -- the only thing left to ask.
-  if self.armed and not used() then self.armed = false end
-  if not self.armed and used() then self.armed = true end
+  -- The passes that could read an empty bag wrongly already decide nothing (see detect), so what the row
+  -- can still draw is the only thing left to ask (see visible).
+  if self.armed and not visible() then self.armed = false end
+  if not self.armed and visible() then self.armed = true end
   return self.armed
 end
 
@@ -352,9 +405,28 @@ local function viewFeed(view, n, refill)
   return out
 end
 
+-- Pack the places a view draws to its front, and answer whether anything moved. A place whose piece the row
+-- cannot draw is not a place: the cells after it take the row up, so a row of three pieces with the first one
+-- used reads two cells wide, and not two cells and a hole where the first stood. Closing places belongs to a
+-- window's own copy -- the list keeps where each piece sat, and a piece still in the bags comes back to its
+-- seat -- so this never touches the history.
+local function packView(out, n)
+  local moved, kept = false, {}
+  for i = 1, n do
+    local key = out[i]
+    if key then
+      kept[#kept + 1] = key
+      if #kept ~= i then moved = true end
+    end
+  end
+  for i = 1, n do out[i] = kept[i] end
+  return moved
+end
+
 -- How long a piece that left the bags is still covered by the carry hold, so the pass that can decide its
--- place is asked for when the hold runs out (see prune and detect).
-local carryWait, carryGen
+-- place is asked for when the hold runs out (see prune and detect). The band is not covered by that hold, only
+-- the cell is: the look that folds the row is asked for when the landing window ends (see foldWait below).
+local carryWait, carryGen, foldWait, foldGen
 
 local function prune(counts)
   -- Nothing is counted or dropped while the cursor carries an item. A picked-up item is in
@@ -387,6 +459,12 @@ local function prune(counts)
         -- cleared it.
         local wait = (carriedAt + CARRY_HOLD) - GetTime()
         if wait > 0 and (not carryWait or wait < carryWait) then carryWait = wait end
+        -- The cell waits for the hold, the band does not: once the piece is out of every bag and off the
+        -- cursor, the row can already tell it is not drawn (see visible), and the sweep that drops the cell
+        -- is the second or so an empty band used to stand for. The window is asked to look when the landing
+        -- window ends -- one repaint, no pass.
+        local fold = (carriedAt + LANDING) - GetTime()
+        if fold > 0 and (not foldWait or fold < foldWait) then foldWait = fold end
       else
         hole(i, key)
       end
@@ -607,6 +685,19 @@ local function detect(only)
   if not only then
     local wait = prune(counts)
     carryWait = nil
+    -- The band does not wait for that sweep. Once the landing window ends the row can tell the piece is not
+    -- drawn (see visible), and asking for a look there folds both windows at the moment the piece is gone
+    -- rather than when the cell is finally dropped. A later release replaces the earlier look, so a burst of
+    -- drops paints once.
+    if foldWait then
+      foldGen = (foldGen or 0) + 1
+      local fgen, left = foldGen, foldWait
+      foldWait = nil
+      C_Timer.After(left + 0.02, function()
+        if foldGen ~= fgen then return end
+        Rec:Refresh()
+      end)
+    end
     if wait then
       -- The one pass that decides a piece which left the bags under the carry hold: it is scheduled for the
       -- moment the hold ends, so the place it left is holed and the row closes. One at a time, and a shorter
@@ -691,6 +782,7 @@ function Rec:Flush()
 end
 
 function Rec:Wipe()
+  Rec.listGen = (Rec.listGen or 0) + 1
   wipe(cells); wipe(seq); wipe(got); wipe(base)
   wipe(locBag); wipe(locSlot)
   wipe(bagView.cells); wipe(pocketView.cells)
@@ -703,6 +795,12 @@ function Rec:Wipe()
   -- rather than on the close. Hidden here, there is nothing left for that Show to draw.
   self:Hide()
   self:Refresh()
+  -- The pocket draws the same list from a pool of its own, and no bag event follows Clear: left alone, its
+  -- row kept the pieces the list no longer held. The cleared figure is in the pocket's layout signature, so
+  -- this pass lays a standing pocket's row out again -- the band closes to its bare caption -- and a pocket
+  -- that is away takes that pass on its next open.
+  local P = ns.Pocket
+  if P and P.Refresh then P:Refresh() end
 end
 
 function Rec:Hide()
@@ -737,17 +835,25 @@ end
 
 function Rec:Feed(n)
   if not self:PocketOn() then return {} end
-  -- The pocket's row keeps the places of the pieces that left while its window stands, exactly as the bags'
-  -- row does: an item used or dropped leaves its cell empty and the pieces after it keep their places, so the
-  -- list does not shuffle under the cursor of a player clearing a row. It closes up in the same two moments --
-  -- the open (see Pocket:Open) and a sort (see Bags:SortSettle) -- never on a paint. A new arrival takes one
-  -- of the empty places, which is what refill here is for.
+  -- The pocket draws the same list the bags draw, in the same order and under the same rule about places: a
+  -- piece that left the bags keeps its place only while it is in hand or still landing, and the full pass
+  -- closes the row up (see Pack). The view is this window's own copy -- its own width, its own places -- and an
+  -- arrival takes a free place rather than moving the row.
   return viewFeed(pocketView, n, true)
 end
 
 function Rec:Where(id)
   if not id then return nil end
   return locBag[id], locSlot[id]
+end
+
+-- Whether the row still has a place to draw. This is the same question the bags' band asks (Rec:Armed above),
+-- asked here so the pocket folds on the same pass: the list keeps a cell past its piece, and reading the cells
+-- alone kept the pocket's band standing a moment longer than the bags' -- the two windows closed on different
+-- passes for what the player sees as one piece leaving. Cheap, side-effect free, and read by the pocket's
+-- layout signature on every bag event.
+function Rec:Holds()
+  return visible()
 end
 
 function Rec:Got(id)
@@ -772,13 +878,11 @@ function Rec:RefreshLock(bag, slot)
     end
   end
 end
--- Close the gaps in the bags' row, and only there. An item that has been used, sold or mailed leaves its
--- cell empty while the ones after it keep their places, so a row of five with the first two gone read as
--- three items stranded in the middle of the window. Slots belong to the window, not to the history: the
--- pocket keeps its own order and its own ghosts, so this rewrites the bags' view alone. It never runs while
--- the player is working in an open row -- the pass that matters is the first paint after the window opens,
--- which settles the row after the dead cells have been dropped and before anything is drawn (see Apply), and
--- the closing pass only saves work.
+-- Close the gaps in the bags' row. An item that has been used, sold or mailed leaves its cell empty while the
+-- ones after it keep their places, so a row of five with the first two gone read as three items stranded in
+-- the middle of the window. Slots belong to the window, not to the history: the pocket keeps its own order and
+-- its own ghosts, so this rewrites the bags' view alone. Asked from the pack of the full pass (see Rec:Pack),
+-- from the first paint after the window opens (see Apply) and from a sort (see Bags:SortSettle).
 function Rec:Settle()
   local out, n = bagView.cells, bagCapacity()
   if not (out and n) then return end
@@ -786,17 +890,12 @@ function Rec:Settle()
   -- first closed the places that were already empty and left the one that mattered standing, which is why the
   -- first Sort after a drop looked like it had done nothing and the second one closed the row.
   if self:BagsOn() then viewFeed(bagView, n, false) end
-  local kept = {}
-  for i = 1, n do
-    if out[i] then kept[#kept + 1] = out[i] end
-  end
-  for i = 1, n do out[i] = kept[i] end
+  return packView(out, n)
 end
 
--- The pocket's own row, closed in the same two moments as the bags': on the way in (Pocket:Open) and on the
--- settle a sort fires (Bags:SortSettle). Its own pool and its own width, because the two windows keep their own
--- order. Returns whether anything moved, so the open that settled can ask for the layout a warm open would
--- otherwise skip -- the settled cells are not painted anywhere until a pass places them.
+-- The pocket's own row, closed the same way. Its own pool and its own width, because the two windows keep
+-- their own order. Returns whether anything moved, so a caller that settled can ask for the layout a warm open
+-- would otherwise skip -- the settled cells are not painted anywhere until a pass places them.
 function Rec:SettlePocket(n)
   local P = ns.Pocket
   local out = pocketView.cells
@@ -806,15 +905,22 @@ function Rec:SettlePocket(n)
   -- a feed reads the history and drops it. Compacting the view as it stands closed the gaps that were already
   -- there and left standing the one that mattered, which is the hole an open on a used-up row showed.
   if self:PocketOn() then viewFeed(pocketView, n, true) end
-  local kept, moved = {}, false
-  for i = 1, n do
-    if out[i] then kept[#kept + 1] = out[i] end
-  end
-  for i = 1, n do
-    if out[i] ~= kept[i] then moved = true end
-    out[i] = kept[i]
-  end
-  return moved
+  return packView(out, n)
+end
+
+-- Both windows draw one list, and both draw it closed up: a place the row cannot draw is not a place, so the
+-- pieces after it take the row up without a hole between them. That is what the player sees after using,
+-- selling or throwing a piece away -- 1 2 3 with 1 gone reads 2 3, and with 1 and 2 gone reads 3 alone at the
+-- front -- and it is the same event for the two windows, so neither closes a moment before the other.
+-- The piece in hand and the carry hold are the exception (see moving): the row would otherwise close under a
+-- piece still landing and shuffle twice for one move. Asked off the full pass, which is the one moment the
+-- list has an answer for every bag, and before either window paints. Answers whether either row moved, which
+-- is what the caller needs to know to make the pocket lay its picture out again (see Rec:Refresh).
+function Rec:Pack()
+  if moving() then return false end
+  local bagMoved = self:Settle()
+  local pocketMoved = self:SettlePocket()
+  return (bagMoved or pocketMoved) and true or false
 end
 
 function Rec:Apply(bags, x, top, size, gap)
@@ -852,7 +958,7 @@ function Rec:Apply(bags, x, top, size, gap)
     frame.wpeRecArm = true
     frame:HookScript("OnShow", function()
       Rec.fresh = true
-      Rec.armed = used() and true or false
+      Rec.armed = visible() and true or false
       -- Repaint now, inside the frame that is showing the window: the client draws at the end of the frame,
       -- so the row is settled before anything of it is on screen. Waiting for the next bag event would draw
       -- the row with its gaps first and settle it a moment later, which is the jump itself.
@@ -917,7 +1023,7 @@ function Rec:Apply(bags, x, top, size, gap)
     -- Hung off the head, centre to centre: the caption and Clear share one baseline, where measuring both
     -- from the frame's top left Clear a pixel low, its shorter font box centring inside a button's height.
     ns.SnapPoint(self.clear, "LEFT", self.label, "RIGHT", 10, 0)
-    self.clear:SetOn(used())
+    self.clear:SetOn(visible())
     self.clear:Show()
   end
   local gen = (bags.styleGen or 0) .. ":" .. tostring(bags.fontPath) .. ":" .. size
@@ -961,6 +1067,10 @@ function Rec:Apply(bags, x, top, size, gap)
   return rowH
 end
 function Rec:Refresh()
+  -- Both rows close up off the full pass, before either window paints (see Rec:Pack). The pocket proves its
+  -- picture by the signature of its layout and not by its cells, so a row that moved has to move that
+  -- signature as well: a warm open would keep drawing the places the pack just closed.
+  if self:Pack() then Rec.orderGen = Rec.orderGen + 1 end
   local a = self.args
   local live = (a and a.bags and a.bags.frame and a.bags.frame:IsShown()) and true or false
   if live and self:Height(a.size) ~= (a.bags.recentH or 0) then

@@ -1182,7 +1182,12 @@ local setKeepCollectible = ns.Setting("cheapKeepCollectible", repaint)
 function Cheap:SetShown(value) setShow(value and true or false) end
 function Cheap:SetCut(value) setCut(value and true or false) end
 function Cheap:SetMaxQuality(value) setMax(value) end
-function Cheap:SetConfirm(value) setConfirm(value) end
+function Cheap:SetConfirm(value)
+  setConfirm(value)
+  -- A pick is a choice, not the first release's default, and the login migration reads this marker to tell
+  -- them apart (Core/Core.lua). Written here, at the pick, it exists only while uncommon is actually held.
+  if WarpeeDB and WarpeeDB.cheapConfirm == "uncommon" then WarpeeDB.cheapConfirmMoved = true end
+end
 function Cheap:SetAuctionSource(value) setSource(value) end
 function Cheap:SetKeep(key, value)
   if key == "cheapKeepConsumable" then setKeepConsumable(value and true or false)

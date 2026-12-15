@@ -133,6 +133,14 @@ function P:Apply(name)
       if ns.DEFAULTS[k] ~= nil then WarpeeDB[k] = ns.CopyDeep(v) end
     end
   end
+  -- A profile that holds uncommon holds a choice, not the first release's default, so the login migration
+  -- must leave it alone on the next visit. The marker is history and is never part of a profile: it is said
+  -- here, at the moment the value arrives, and gone again whenever the value is not uncommon.
+  WarpeeDB.cheapConfirmMoved = (WarpeeDB.cheapConfirm == "uncommon") and true or nil
+  -- The paint path keeps the badge order in a cache and is told to drop it wherever the order moves. A profile
+  -- carries an order of its own, so a switch is one of those places -- otherwise the badges kept drawing in the
+  -- order of the profile that was left until the next reload.
+  if ns.BadgeOrderBump then ns.BadgeOrderBump() end
   WarpeeDB[SELECTED] = name ~= RESERVED and name or nil
   ns.FillComputed(WarpeeDB)
   ns.SanitizeConfig(WarpeeDB)
@@ -165,6 +173,18 @@ function P:ResetActive()
   ns.WipeConfig(WarpeeDB)
   ns.FillComputed(WarpeeDB)
   ns.SanitizeConfig(WarpeeDB)
+  -- Keys WipeConfig cannot reach, because they are not settings with a factory value: the badge order and the
+  -- cheap window's place. Left standing, a reset moved the bags, the bank, the pocket and the bag window back
+  -- and left these two where the player had put them -- the order panel showing a list the reset had not asked
+  -- for, and the cheap window still stuck to the same edge. The bump is part of the clear: the paint path keeps
+  -- the order in a cache that is only rebuilt when it is told the order moved.
+  WarpeeDB.badgeOrder = nil
+  WarpeeDB.cheapAttach, WarpeeDB.cheapPos = nil, nil
+  if ns.BadgeOrderBump then ns.BadgeOrderBump() end
+  -- Two keys are deliberately kept. `locale` is the addon's own language, chosen in the first-run pick and not
+  -- a look the reset is about; taking it away would switch the text under a player who never asked. And
+  -- `curOnlyTransfer` is the filter the currency panel opens with -- a way of working, like the wallet's arrival
+  -- tab, not a setting the reset means to answer.
   -- A reset puts back the questions this addon asks: the marks that say a key was already chosen go, and
   -- both rows ask again at once rather than on the next login. The bindings themselves belong to the
   -- client and stay where they are -- a reset of the settings is no reason to take a key off a keyboard,
@@ -179,6 +199,9 @@ function P:ResetActive()
     ns.Applying = false
     if not ok then error(err, 0) end
   end
+  -- The cheap list is the one window ApplyAll does not place, so an open one would keep the spot the reset has
+  -- just taken away. Placing it here is the same call its first open makes: back on the bags' seam.
+  if ns.Cheap and ns.Cheap.frame and ns.Cheap.frame:IsShown() and ns.Cheap.Place then ns.Cheap:Place() end
   WarpeeDB[LIST] = WarpeeDB[LIST] or {}
   WarpeeDB[LIST][active] = self:Capture()
   return true

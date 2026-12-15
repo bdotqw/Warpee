@@ -439,12 +439,12 @@ local STRINGS = {
   ["Bank growth corner"] = "Угол роста банка",
   ["Pocket growth corner"] = "Угол роста кармана",
   ["Center"] = "Центр",
-  ["Snap to windows"] = "Прилипание к окнам",
+  ["Snap to bags"] = "Прилипание к сумкам",
   ["The corner of the screen the bag window hangs from. It grows away from that corner as your bags fill."] =
     "Угол экрана, от которого висит окно сумок. По мере заполнения сумок окно растёт от этого угла.",
   ["The corner the pocket hangs from. Snapping it against another window sets this by itself."] =
     "Угол, от которого висит карман. Прилипание к другому окну выставляет его само.",
-  ["Near the bags or the bank, the pocket lines up with it and holds that seam when the window resizes. When the bags or the bank are moved, the pocket keeps its offset and comes along."] = "Рядом с сумками или банком карман встаёт встык и держит этот стык при изменении размера окна. Если окно перетащить, карман сохраняет своё расстояние и едет вместе с ним.",
+  ["Near the bags, the pocket lines up with them and holds that seam when the window resizes. When the bags are moved, the pocket keeps its offset and comes along."] = "Рядом с сумками карман встаёт встык и держит этот стык при изменении размера окна. Если перетащить сумки, карман сохраняет своё расстояние и едет вместе с ними.",
   ["Text size"] = "Размер текста",
   ["X offset"] = "Сдвиг по X",
   ["Y offset"] = "Сдвиг по Y",

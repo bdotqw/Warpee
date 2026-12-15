@@ -810,11 +810,16 @@ flow.noCat = function() return not (flow.catGet() or flow.bankCatGet()) end
 -- Both view keys have a second writer in Features/Welcome.lua, the first-run pick that sets the bags and
 -- the bank at once. The stores live here and on Bags (SetView), so the two surfaces write the same pair;
 -- the passes stay with each caller, since the first-run path lays the window out before it is shown.
-local setBankView = ns.Setting("bankView")
+-- The pass belongs here, not at the callers: the bank reads the key when it lays out, so a write with no
+-- refresh leaves an open bank in the old picture until it is reopened. Both callers that exist -- the settings
+-- row and the first-run pick -- refreshed by hand beside the write, which is exactly how a third caller would
+-- get it wrong, so each of them now only stores.
+local setBankView = ns.Setting("bankView", function()
+  if ns.Bank and ns.Bank.Refresh then ns.Bank:Refresh() end
+end)
 function Options:SetBankView(mode) setBankView(mode) end
 flow.bankCatSet = function(v)
   Options:SetBankView(v and "cat" or "grid")
-  if ns.Bank and ns.Bank.Refresh then ns.Bank:Refresh() end
   -- A row pass, not a reflow: a reflow would rebuild the page under the open menu.
   if Options.RefreshSoon then Options:RefreshSoon() end
 end

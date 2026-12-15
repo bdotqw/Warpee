@@ -1341,8 +1341,18 @@ end
 function Bags:HasCurrencies()
   local CI = C_CurrencyInfo
   if not CI then return false end
-  if CI.GetBackpackCurrencyInfo and CI.GetBackpackCurrencyInfo(1) then return true end
-  return CI.GetCurrencyListSize and (CI.GetCurrencyListSize() or 0) > 0 or false
+  -- One open calls the header pass two or three times over (Layout or Resume both run VendorState and
+  -- UpdateMeta, and the row's own OnShow request follows a beat later), and on a character with no tracked
+  -- currency every call falls through to GetCurrencyListSize. The answer stands until a currency event
+  -- or a tracking change moves Cur.gen.
+  local C = ns.Cur
+  local gen = C and C.gen
+  if gen and self.curAvailGen == gen and self.curAvailCI == CI then return self.curAvail end
+  local yes = false
+  if CI.GetBackpackCurrencyInfo and CI.GetBackpackCurrencyInfo(1) then yes = true
+  elseif CI.GetCurrencyListSize and (CI.GetCurrencyListSize() or 0) > 0 then yes = true end
+  if gen then self.curAvailGen, self.curAvailCI, self.curAvail = gen, CI, yes end
+  return yes
 end
 
 function Bags:CurrenciesHidden() return self.curStrip == false end
@@ -6329,11 +6339,10 @@ function Bags:SortSettle()
   C_Timer.After(0.2, function()
     if self.sortGen ~= gen then return end
     self.sorting = false
-    -- The row of recent items is compacted in the moments nobody is watching it: on the way in and on the way
-    -- out of the window. A sort is the third such moment -- the grid is rearranged under the player's hand on
-    -- purpose, so the row tidying in the same frame reads as part of that gesture rather than a jump -- and
-    -- doing it here, on the settled order, is what keeps it to one shift: the bag updates the sort fires would
-    -- otherwise settle the row again and again while the sort is still cascading.
+    -- A sort packs the row on the settled order. The full pass packs it as well (see Rec:Pack), and a sort fires
+    -- a burst of bag updates; doing the pack here, once, is what keeps the row to one shift instead of tidying
+    -- again and again while the sort is still cascading. The grid is rearranged under the player's hand on
+    -- purpose, so the row tidying in the same frame reads as part of that gesture rather than a jump.
     local R = ns.Recent
     if R and R.Settle and R.args and self.frame and self.frame:IsShown() then
       R:Settle()

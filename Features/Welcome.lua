@@ -40,12 +40,12 @@ end
 -- A first-run choice applies to both windows, not just the previewed bags.
 function Welcome:Commit(mode)
   -- Both views go through the same setters the settings page uses, so the first-run pick and a later
-  -- change write the same keys and the same module copy.
+  -- change write the same keys and the same module copy. The bank refresh is the setter's own pass now:
+  -- asking for it again here would be the second hand on the same switch.
   Bags:SetView(mode)
   ns.Options:SetBankView(mode)
   self.committed = mode
   if Bags.frame and Bags.frame:IsShown() then Bags:Layout(true) end
-  if ns.Bank and ns.Bank.Refresh then ns.Bank:Refresh() end
   self:Finish()
 end
 

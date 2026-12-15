@@ -1286,11 +1286,19 @@ local function forgetItem(id)
   if not id then return nil end
   local links, seen = {}, {}
   local set = idKeys[tostring(id)]
+  -- The link a cache key belongs to: a snapshot question is the link with "|class|level|side" on its end, and
+  -- the link itself carries "|" of its own (colour codes, "|H", "|h", "|r"). Cutting at the first bar chopped
+  -- the colour and the name off a full hyperlink, so the fragment matched no key and no cell: the arriving
+  -- item's answer was never dropped and its cell never asked again -- a class-restricted cloth piece read
+  -- "yes" while the data was cold and stayed unringed until the box was closed and opened.
+  local function base(key)
+    return key:match("^(.-)|[^|]+|[^|]+|[01]$") or key
+  end
   local function note(key)
     -- A verdict the client had already described the item for is not a guess, and a load event naming it is not
     -- news: it is usually the load our own read asked for, arriving a beat later.
     if loadedAt[key] then return end
-    local l = key:match("(item:[^|]+)")
+    local l = base(key)
     if not l or seen[l] then return end
     seen[l] = true
     links[#links + 1] = l
@@ -1306,17 +1314,24 @@ local function forgetItem(id)
     if dead then for _, key in ipairs(dead) do set[key] = nil end end
   end
   for _, l in ipairs(links) do
-    unusableCache[l], warboundCache[l], hopeless[l] = nil, nil, nil
-    retries[l], snapAsked[l], loadedAt[l], tipDump[l], tipPending[l] = nil, nil, nil, nil, nil
+    if not loadedAt[l] then
+      unusableCache[l], warboundCache[l], hopeless[l] = nil, nil, nil
+      retries[l], snapAsked[l], loadedAt[l], tipDump[l], tipPending[l] = nil, nil, nil, nil, nil
+    else
+      -- A live verdict taken on a described item stands, but a saved box asking the same piece still has to
+      -- read the tooltip that just arrived, not a dump kept from before.
+      tipDump[l], tipPending[l] = nil, nil
+    end
   end
   -- The snapshot keeps one key per question ("link|class|level|side"), and the index holds every one of them under
   -- the same id, so they are dropped by address. The scan of the whole snapshot table that stood here ran once per
   -- link and was the other half of the cost this handler used to carry after a bank visit.
   if set then
     for key in pairs(set) do
-      local l = key:match("(item:[^|]+)")
-      if l and seen[l] then
+      local l = base(key)
+      if l and seen[l] and not loadedAt[key] then
         for i = 1, #cacheTables do cacheTables[i][key] = nil end
+        tipDump[key], loadedAt[key] = nil, nil
       end
     end
   end

@@ -367,12 +367,12 @@ local STRINGS = {
   ["Bank growth corner"] = "Canto de crescimento do banco",
   ["Pocket growth corner"] = "Canto de crescimento do bolso",
   ["Center"] = "Centro",
-  ["Snap to windows"] = "Encaixar nas janelas",
+  ["Snap to bags"] = "Encaixar nas bolsas",
   ["The corner of the screen the bag window hangs from. It grows away from that corner as your bags fill."] =
     "O canto da tela em que a janela das bolsas está pendurada. Ela cresce a partir desse canto conforme as bolsas enchem.",
   ["The corner the pocket hangs from. Snapping it against another window sets this by itself."] =
     "O canto em que o bolso está pendurado. Encaixá-lo em outra janela define isso sozinho.",
-  ["Near the bags or the bank, the pocket lines up with it and holds that seam when the window resizes. When the bags or the bank are moved, the pocket keeps its offset and comes along."] = "Perto das bolsas ou do banco, o bolso se alinha e mantém essa emenda quando a janela muda de tamanho. Se a janela for movida, o bolso mantém a distância e acompanha.",
+  ["Near the bags, the pocket lines up with them and holds that seam when the window resizes. When the bags are moved, the pocket keeps its offset and comes along."] = "Perto das bolsas, o bolso se alinha com elas e mantém essa emenda quando a janela muda de tamanho. Se as bolsas forem movidas, o bolso mantém a distância e as acompanha.",
   ["Text size"] = "Tamanho do texto",
   ["X offset"] = "Deslocamento X",
   ["Y offset"] = "Deslocamento Y",

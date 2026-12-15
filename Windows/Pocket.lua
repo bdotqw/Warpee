@@ -293,7 +293,14 @@ end
 -- options page and the lock button go through one setter and neither can save a value without the pass
 -- behind it. What the window only reads is not a setting and stays out of this block: `pocket` is the pin
 -- list, `pocketBind` records a one-time key assignment.
-local setLock = ns.Setting("pocketLock", function() Pocket:Refresh() end)
+local setLock = ns.Setting("pocketLock", function()
+  Pocket:Refresh()
+  -- A warm Refresh runs Resume, which leaves the header where it stood and never touches the mark, so
+  -- the button is repainted here, on the one pass every writer of the key goes through. Without it the
+  -- click changed the state while the padlock kept the old pose until the pointer left or a bag event
+  -- laid the window out again.
+  if Pocket.lockBtn then Pocket.lockBtn:Repaint() end
+end)
 local setRows = ns.Setting("pocketRows", function() Pocket:Refresh() end)
 local setCols = ns.Setting("pocketCols", function() Pocket:Refresh() end)
 local setRecentTwo = ns.Setting("pocketRecentTwo", function() Pocket:Refresh() end)
@@ -1019,7 +1026,8 @@ function Pocket:Build()
   -- the universal open-padlock) = unlocked. The glyph keeps the row's own ink in both states (dim at
   -- rest, text under the pointer) with no accent, so nothing in the row jumps. wpeLockHinge tells the
   -- fit to reserve headroom for the lift in both states, so the body never moves when it toggles;
-  -- wpeLockOpen picks the pose. The paint runs on every hover, so the pose is reasserted there.
+  -- wpeLockOpen picks the pose. The paint runs on every hover and on the lock's own setter, so the
+  -- pose follows the state even when the window is open and no layout pass runs.
   local lock = ns.CreateGlyphButton(w, "lock")
   lock.wpeLockHinge = true
   lock:SetScript("OnClick", function() Pocket:ToggleLock() end)
@@ -1159,10 +1167,15 @@ end
 -- What the pocket's picture is made of, as one string: the slots it is cut into, the size and face it draws them
 -- at, and the density the client's pixel scale gives it. Nothing about what is pinned lives in here: a pin that
 -- moved, or a bag that changed, raises keyDirty -- Refresh sets it on every bag event even with the window shut,
--- and that is the flag the open reads.
+-- and that is the flag the open reads. The Recent list is in it three times: how many times it has been cleared,
+-- since Clear is not a bag event at all; whether the row can still draw a place -- the list keeps a cell past its
+-- piece, so that answer, and not the cell's going, is what folds the band (see Features/Recent.lua, Rec:Holds);
+-- and how many times the row has been packed, since a place that closed up is a different picture with the same
+-- cells in it (see Features/Recent.lua, Rec:Pack).
 function Pocket:LayoutSig()
   local Bags = ns.Bags
   local d = ns.Density(pocketSize())
+  local R = ns.Recent
   return table.concat({
     tostring(self:Cols()), tostring(self:Rows()),
     tostring(self:RecentRows()), tostring(self:RecentCount()),
@@ -1171,6 +1184,9 @@ function Pocket:LayoutSig()
     tostring(d.pocketPad), tostring(d.font), tostring(d.labelH),
     tostring(self:PlayerLevel()),
     tostring(self.frame and self.frame:GetEffectiveScale() or 0),
+    tostring(R and R.listGen or 0),
+    tostring((R and R.Holds and R:Holds()) and true or false),
+    tostring(R and R.orderGen or 0),
   }, ":")
 end
 
@@ -1314,9 +1330,11 @@ function Pocket:Layout()
     -- up to it. That is the bare band Favorites keeps over the sections (see Features/Favorites.lua): an empty
     -- row with its cells reserved reads as a plate of holes a caption happens to sit over. The first item
     -- brings the rows and the strip back down, so the caption climbs with them -- the shift belongs to an
-    -- arrival, not to an open on an empty list.
+    -- arrival, not to an open on an empty list. Counted by the question the bags' band asks (Features/Recent.lua,
+    -- Rec:Draws): an id the list keeps after its piece has gone is drawn by neither window, and reading the
+    -- ids alone is what kept this band standing after the bags' had folded.
     local filled = 0
-    for i = 1, recCount do if feed[i] then filled = filled + 1 end end
+    for i = 1, recCount do if R:Draws(feed[i]) then filled = filled + 1 end end
     self.recBare = (filled == 0) or nil
     self.recWipe.Text:SetFont(path, ns.HeadSize(FONT - 5), ns.OutlineFlags())
     self.recWipe:SetSize(math.ceil(self.recWipe.Text:GetStringWidth()) + 8, LABEL_H)
@@ -1780,8 +1798,8 @@ function Pocket:Open()
       w:SetPoint("CENTER")
     end
   end
-  -- The row closes its gaps on the way in, while nothing of it is on screen, the way the bags' row does: a
-  -- cell whose piece left keeps its place while the window stands, and reopening on a list with its middle
+  -- The row is packed on the way in, while nothing of it is on screen, as the bags' row is: a pocket that stood
+  -- away while the list changed can hold places no pass has closed, and reopening on a list with its middle
   -- missing reads as the list shrinking under the player. A settle that moved anything also makes the warm
   -- open impossible -- the cells have to be placed again, and Resume places nothing.
   if ns.Recent and ns.Recent.SettlePocket and ns.Recent:SettlePocket() then keyDirty = true end

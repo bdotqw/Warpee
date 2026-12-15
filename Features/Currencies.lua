@@ -14,6 +14,10 @@ local Theme = ns.Theme
 
 local Cur = {}
 ns.Cur = Cur
+-- Bumped whenever a currency event or a tracking change may have moved what the header's currency switch
+-- should say: the bags' HasCurrencies caches its answer against this number, so one open reads the client's
+-- list once instead of once per header pass.
+Cur.gen = 0
 
 local CHIP_GAP  = 12   -- cell to cell, both ways
 -- The compact row's own measure: one chip of a number and a sixteen-point icon, eight points of air
@@ -1545,6 +1549,10 @@ function Cur:Measure(size, gap, gridW, cols)
   self.sig = #rows
   if #rows == 0 then
     self.nRows = 0
+    -- An empty row has no seats to place, so the layout has already settled it: leaving `placed` false made
+    -- the OnShow request call B:Layout() again a beat after every open on a character that tracks no
+    -- currency, repainting the whole grid for nothing.
+    self.placed = true
     return 0
   end
   if self.cmp then
@@ -1730,6 +1738,7 @@ end
 -- before the next layout.
 function Cur:Invalidate()
   dirty = true
+  Cur.gen = Cur.gen + 1
 end
 
 -- Whether the rows in hand still answer the client's list: a currency event since the last read says they may
@@ -1819,6 +1828,7 @@ local ev = CreateFrame("Frame")
 ev:RegisterEvent("CURRENCY_DISPLAY_UPDATE")
 ev:RegisterEvent("PLAYER_ENTERING_WORLD")
 ev:SetScript("OnEvent", function(_, event, currencyType)
+  Cur.gen = Cur.gen + 1
   -- The client names the currency. When it is already on the row, only that one count is asked for and
   -- written in -- the same single read a bag cache takes. The event's own quantity is not used: it is wrong
   -- for some currencies (Conquest), and one GetCurrencyInfo is far cheaper than the whole watched list.
@@ -1856,6 +1866,7 @@ end)
 -- on a client without it, the setters are watched the old way.
 local function watchTracking()
   dirty = true
+  Cur.gen = Cur.gen + 1
   Cur:Request()
 end
 local watchedCallback = false

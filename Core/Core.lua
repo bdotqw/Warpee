@@ -189,10 +189,27 @@ function ns.NormalizeConfig(db)
   end
 end
 
+-- autoOpen is one table default holding a switch per window, and a profile stores only the switches that
+-- existed when it was captured: a window added later is absent from a profile or an imported code written
+-- before it, and autoOpenBags reads a missing switch as off. Applying a profile replaces the whole table,
+-- so the factory copy seeded a moment earlier goes with it, and the two switches that arrived with the
+-- item-upgrade and catalyst windows had to be patched back by hand on the login path -- which left them
+-- reading as off after every profile switch, until the next login. Filling the gaps from the default table
+-- here, once NormalizeConfig has guaranteed a table, gives login, a profile switch, a reset and an import
+-- the same step, and a window added later needs no second line anywhere.
+function ns.FillAutoOpen(db)
+  local want = DEFAULTS.autoOpen
+  if not (db and want and type(db.autoOpen) == "table") then return end
+  for k, v in pairs(want) do
+    if db.autoOpen[k] == nil then db.autoOpen[k] = copyDeep(v) end
+  end
+end
+
 local function fillComputed(db)
   local curExp = LE_EXPANSION_LEVEL_CURRENT
                  or (GetExpansionLevel and GetExpansionLevel()) or 0
   ns.NormalizeConfig(db)
+  ns.FillAutoOpen(db)
   if db.vendorTokenExp then
     for i = 0, curExp do
       if db.vendorTokenExp[i] == nil then
@@ -901,18 +918,19 @@ local function onLogin()
   -- therefore reproduced as stored, not re-migrated on the next login. Old codes keep uncommon too: a code
   -- cannot tell the first release's default from a pick made on purpose, and treating every uncommon as old
   -- would overwrite a deliberate choice to fix a rare one.
-  if WarpeeDB.cheapConfirm == "uncommon" and not WarpeeDB.cheapConfirmMoved then
-    WarpeeDB.cheapConfirm = "common"
+  --
+  -- The marker means one thing only -- this save holds uncommon because it was picked, not because it shipped
+  -- that way -- so it is kept only while the save holds uncommon, and the pick itself writes it
+  -- (Cheap:SetConfirm, and P:Apply for a profile that arrives holding one). Written on every login before, it
+  -- sat in every save for good while saying nothing, and a save that never picks uncommon never carries it now.
+  if WarpeeDB.cheapConfirm == "uncommon" then
+    if not WarpeeDB.cheapConfirmMoved then WarpeeDB.cheapConfirm = "common" end
+  else
+    WarpeeDB.cheapConfirmMoved = nil
   end
-  WarpeeDB.cheapConfirmMoved = true
   fillDefaults(WarpeeDB)
-  -- autoOpen is a table default, so fillDefaults only seeds it whole on a fresh profile; a profile
-  -- that predates these two keys keeps its table and would read them as nil (off). Seed the pair so
-  -- the shipped default (on) reaches everyone, the way the rest of the auto-open toggles ship on.
-  if WarpeeDB.autoOpen then
-    if WarpeeDB.autoOpen.itemupgrade == nil then WarpeeDB.autoOpen.itemupgrade = true end
-    if WarpeeDB.autoOpen.catalyst == nil then WarpeeDB.autoOpen.catalyst = true end
-  end
+  -- A missing auto-open switch is filled by fillComputed below, which is the same step a profile switch
+  -- runs: seed it in one place rather than twice.
   for i = 1, #NUMERIC do
     local k = NUMERIC[i]
     if WarpeeDB[k] ~= nil then WarpeeDB[k] = tonumber(WarpeeDB[k]) or DEFAULTS[k] end
