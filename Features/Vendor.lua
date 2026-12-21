@@ -547,6 +547,18 @@ local pending = {}
 function Vendor:IsOpen() return open end
 function Vendor:Busy() return run ~= nil end
 
+-- The merchant dim caches its answer per cell and only asks the purchase record when the cell was blocked.
+-- A piece bought at the counter lands in the bags and is painted before the client has written its refund
+-- record, so that first answer says "no value" and the cell stays grey. The transaction's own update is the
+-- signal to ask those blocked cells again once the client's record is in place; nothing else changed about
+-- them, so the cheap re-ask is enough.
+function Vendor:RecheckBlocked()
+  if not self:IsOpen() then return end
+  local B = ns.Bags
+  if not (B and B.ClearBlocks) then return end
+  if B.frame and B.frame:IsShown() then B:ClearBlocks(true) else B:ClearBlocks(false) end
+end
+
 -- A repair-only NPC -- the summoned Auto-Hammer, Blingtron, Reaves and the like -- still fires
 -- MERCHANT_SHOW, so open alone does not mean the merchant buys. There is no direct "can buy" flag,
 -- but such a bot carries no wares: a stall with nothing for sale never buys, while any merchant that
@@ -723,6 +735,7 @@ function Vendor:Repair()
 end
 ev:RegisterEvent("MERCHANT_SHOW")
 ev:RegisterEvent("MERCHANT_CLOSED")
+pcall(ev.RegisterEvent, ev, "MERCHANT_UPDATE")
 pcall(ev.RegisterEvent, ev, "MERCHANT_CONFIRM_TRADE_TIMER_REMOVAL")
 pcall(ev.RegisterEvent, ev, "PLAYER_ENTERING_WORLD")
 ev:SetScript("OnEvent", function(_, event)
@@ -752,6 +765,14 @@ ev:SetScript("OnEvent", function(_, event)
     -- greyed cells are the only ones asked again. The bags are still up here: Core closes them on the
     -- interaction hide that follows, so a full pass was repainting a window about to disappear.
     if ns.Bags then ns.Bags:VendorState("vendorClosed") end
+  elseif event == "MERCHANT_UPDATE" then
+    -- Any vendor transaction, a purchase included, updates the shelf and the slot's purchase record. Give
+    -- the client the frame to finish writing the record, then re-ask the cells the merchant had greyed.
+    if open then
+      C_Timer.After(0, function()
+        if open then Vendor:RecheckBlocked() end
+      end)
+    end
   elseif event == "PLAYER_ENTERING_WORLD" then
     -- The world is up and the bags read true: the moment the folded-in gear locks can be moved onto
     -- the copies the player is carrying.
