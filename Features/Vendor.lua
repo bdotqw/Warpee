@@ -365,12 +365,20 @@ local function sellPrice(link)
   return tonumber(p) or 0
 end
 
--- A piece the merchant will take back for a full refund within its window. The client keeps the
--- purchase record per slot, and refundSeconds is the live remainder (zero once the window passed);
--- it covers both gold purchases and those paid in an alternate currency, whose sell price can be
--- nothing while the refund is still available. A slot with no record answers nil, so this stays false.
+-- A piece the merchant will take back for a full refund within its window. The client's own
+-- CanBeRefunded is the first answer, on the item location it reads everywhere else; the purchase record
+-- per slot is the fallback for a client without it, where refundSeconds is the live remainder (zero once
+-- the window passed). Both cover gold purchases and those paid in an alternate currency, whose sell
+-- price can be nothing while the refund is still available.
 function Vendor:Refundable(bag, slot)
   if not (bag and slot) then return false end
+  if ItemLocation and ItemLocation.CreateFromBagAndSlot and C_Item and C_Item.CanBeRefunded then
+    local okLoc, loc = pcall(ItemLocation.CreateFromBagAndSlot, ItemLocation, bag, slot)
+    if okLoc and loc then
+      local ok, live = pcall(C_Item.CanBeRefunded, loc)
+      if ok and live then return true end
+    end
+  end
   local get = C_Container.GetContainerItemPurchaseInfo
   if not get then return false end
   local ok, info = pcall(get, bag, slot, false)
@@ -559,6 +567,106 @@ function Vendor:RecheckBlocked()
   if B.frame and B.frame:IsShown() then B:ClearBlocks(true) else B:ClearBlocks(false) end
 end
 
+-- A purchase lands in the bags before the client's refund answer does, so the first paint sees a piece
+-- with no value and caches it grey. A bought piece is always a fresh acquisition, so the ones the
+-- merchant could still take back are watched for a short while and the blocked cells are asked again
+-- the moment the answer turns live. What was already asked and stayed a plain no-value piece is not put
+-- on the watch again until the next visit.
+local REFUND_TRIES = 20
+local refundWatch, refundChecked, refundBaseline = {}, {}, {}
+local refundTicker
+
+local function stopRefundWatch()
+  if refundTicker then refundTicker:Cancel(); refundTicker = nil end
+  refundWatch = {}
+end
+
+local function itemGuid(bag, slot)
+  if ItemLocation and ItemLocation.CreateFromBagAndSlot and C_Item and C_Item.GetItemGUID then
+    local okLoc, loc = pcall(ItemLocation.CreateFromBagAndSlot, ItemLocation, bag, slot)
+    if okLoc and loc then
+      local ok, guid = pcall(C_Item.GetItemGUID, loc)
+      if ok and guid then return guid end
+    end
+  end
+  return nil
+end
+
+local function liveBags()
+  local bags = {}
+  for _, bag in ipairs(ns.playerBags or {}) do bags[#bags + 1] = bag end
+  if ns.reagentBag then bags[#bags + 1] = ns.reagentBag end
+  return bags
+end
+
+local function slotKey(bag, slot, info)
+  return itemGuid(bag, slot) or (bag .. ":" .. slot .. ":" .. tostring(info.itemID))
+end
+
+-- What the player was already carrying when the counter opened: those pieces were painted by the
+-- merchant edge itself, so the watch is only for what lands in the bags during the visit.
+local function snapshotRefunds()
+  refundBaseline = {}
+  local C = C_Container
+  if not (C and C.GetContainerItemInfo) then return end
+  for _, bag in ipairs(liveBags()) do
+    local n = C.GetContainerNumSlots and (C.GetContainerNumSlots(bag) or 0) or 0
+    for slot = 1, n do
+      local info = C.GetContainerItemInfo(bag, slot)
+      if info and info.itemID then
+        refundBaseline[slotKey(bag, slot, info)] = true
+      end
+    end
+  end
+end
+
+local function refundTick()
+  if not Vendor:IsOpen() then stopRefundWatch(); return end
+  local hit = false
+  for key, e in pairs(refundWatch) do
+    local info = C_Container.GetContainerItemInfo(e.bag, e.slot)
+    if not (info and info.itemID == e.id) then
+      refundWatch[key] = nil
+    elseif Vendor:Refundable(e.bag, e.slot) then
+      refundWatch[key] = nil
+      refundChecked[key] = true
+      hit = true
+    else
+      e.left = e.left - 1
+      if e.left <= 0 then
+        refundWatch[key] = nil
+        refundChecked[key] = true
+      end
+    end
+  end
+  if not next(refundWatch) then stopRefundWatch() end
+  if hit then Vendor:RecheckBlocked() end
+end
+
+function Vendor:WatchRefunds()
+  if not (self:IsOpen() and self.CanBuy and self:CanBuy()) then return end
+  local C = C_Container
+  if not (C and C.GetContainerItemInfo) then return end
+  local added = false
+  for _, bag in ipairs(liveBags()) do
+    local n = C.GetContainerNumSlots and (C.GetContainerNumSlots(bag) or 0) or 0
+    for slot = 1, n do
+      local info = C.GetContainerItemInfo(bag, slot)
+      if info and info.itemID and info.hasNoValue then
+        local key = slotKey(bag, slot, info)
+        if not refundBaseline[key] and not refundChecked[key] and not refundWatch[key]
+           and not self:Refundable(bag, slot) then
+          refundWatch[key] = { bag = bag, slot = slot, id = info.itemID, left = REFUND_TRIES }
+          added = true
+        end
+      end
+    end
+  end
+  if added and not refundTicker and C_Timer and C_Timer.NewTicker then
+    refundTicker = C_Timer.NewTicker(0.05, refundTick)
+  end
+end
+
 -- A repair-only NPC -- the summoned Auto-Hammer, Blingtron, Reaves and the like -- still fires
 -- MERCHANT_SHOW, so open alone does not mean the merchant buys. There is no direct "can buy" flag,
 -- but such a bot carries no wares: a stall with nothing for sale never buys, while any merchant that
@@ -741,6 +849,9 @@ pcall(ev.RegisterEvent, ev, "PLAYER_ENTERING_WORLD")
 ev:SetScript("OnEvent", function(_, event)
   if event == "MERCHANT_SHOW" then
     open = true
+    refundChecked = {}
+    stopRefundWatch()
+    snapshotRefunds()
     Vendor.repaired = nil
     if ns.Bags then ns.Bags:VendorState() end
     C_Timer.After(0.3, function()
@@ -758,6 +869,7 @@ ev:SetScript("OnEvent", function(_, event)
     end)
   elseif event == "MERCHANT_CLOSED" then
     open = false
+    stopRefundWatch()
     Vendor.repaired = nil
     settleMarks()
     finish()

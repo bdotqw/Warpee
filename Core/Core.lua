@@ -1054,6 +1054,7 @@ end
 
 local function onBagsSettled()
   if Bags.sorting then Bags:SortSettle() else Bags:UpdateDirty() end
+  if ns.Vendor and ns.Vendor.WatchRefunds then ns.Vendor:WatchRefunds() end
 end
 
 local function onCooldowns()
