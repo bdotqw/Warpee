@@ -627,6 +627,12 @@ local function refundTick()
     local info = C_Container.GetContainerItemInfo(e.bag, e.slot)
     if not (info and info.itemID == e.id) then
       refundWatch[key] = nil
+    elseif not info.hasNoValue then
+      -- A piece that now carries a sell price is not the merchant dim's concern, so the refund
+      -- question is not put to it; the re-ask still clears any grey left from when it had none.
+      refundWatch[key] = nil
+      refundChecked[key] = true
+      hit = true
     elseif Vendor:Refundable(e.bag, e.slot) then
       refundWatch[key] = nil
       refundChecked[key] = true
