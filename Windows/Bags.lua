@@ -4740,14 +4740,19 @@ end
 -- turn into coin, so dimming it points the eye straight at what can. The gate follows CanBuy, not
 -- IsOpen: a repair-only stall opens a merchant that takes nothing, and dimming the whole window
 -- there would say nothing. hasNoValue is the game's own no-sale flag, off the container info, so
--- it costs a layout no tooltip scan, in keeping with the addon's no-scan-per-slot rule. Soulbound
+-- it costs a layout no tooltip scan, in keeping with the addon's no-scan-per-slot rule. A piece
+-- still inside its refund window is the exception: it can be handed back for its purchase price
+-- (often paid in a currency, so hasNoValue is true), and only the merchant slot can tell. Soulbound
 -- stays lit: a bound piece sells like any other.
 function ns.VendorBlocked(b)
-  if not (ns.Vendor and ns.Vendor.CanBuy and ns.Vendor:CanBuy()) then return false end
+  local V = ns.Vendor
+  if not (V and V.CanBuy and V:CanBuy()) then return false end
   if not (b and b.wpeBagID and b.GetID) then return false end
   local info = C_Container.GetContainerItemInfo(b.wpeBagID, b:GetID())
   if not info then return false end
-  return info.hasNoValue and true or false
+  if not info.hasNoValue then return false end
+  if V.Refundable and V:Refundable(b.wpeBagID, b:GetID()) then return false end
+  return true
 end
 
 -- Whether any of the addon's own interaction windows is open. The five blocked checks below each name one,

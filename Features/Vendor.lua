@@ -365,10 +365,16 @@ local function sellPrice(link)
   return tonumber(p) or 0
 end
 
-local function refundable(bag, slot)
+-- A piece the merchant will take back for a full refund within its window. The client keeps the
+-- purchase record per slot, and refundSeconds is the live remainder (zero once the window passed);
+-- it covers both gold purchases and those paid in an alternate currency, whose sell price can be
+-- nothing while the refund is still available. A slot with no record answers nil, so this stays false.
+function Vendor:Refundable(bag, slot)
+  if not (bag and slot) then return false end
   local get = C_Container.GetContainerItemPurchaseInfo
   if not get then return false end
-  local info = get(bag, slot, false)
+  local ok, info = pcall(get, bag, slot, false)
+  if not ok then return false end
   return (type(info) == "table" and (tonumber(info.refundSeconds) or 0) > 0) and true or false
 end
 function Vendor:Ilvl()
@@ -403,7 +409,7 @@ function Vendor:Sellable(bag, slot, id, link)
   local info = bag and C_Container.GetContainerItemInfo(bag, slot)
   if info and info.itemID ~= id then info = nil end
   if not self:CanLock(info, link) then return false end
-  if bag and slot and (questItem(bag, slot) or refundable(bag, slot)) then return false end
+  if bag and slot and (questItem(bag, slot) or self:Refundable(bag, slot)) then return false end
   -- The class comes off whatever the id has: a ghost in the pocket or the favorites row is pinned by id
   -- alone, and GetItemInfoInstant takes an itemID as readily as a link -- a nil link here was a hard error
   -- on every alt-click of such a ghost.
@@ -485,7 +491,7 @@ function Vendor:Scan(junkOnly)
           if take and keepWb and wb then take = false; kept = kept + 1 end
           if take and keepGems and hasGems(link) then take = false; kept = kept + 1 end
         end
-        if take and refundable(bag, slot) then take = false; veto = true end
+        if take and self:Refundable(bag, slot) then take = false; veto = true end
         if take and questItem(bag, slot) then take = false; veto = true end
         if classID == Enum.ItemClass.Battlepet then take = false; veto = true end
         -- The carousel: a lock means never, whatever the rules above said, and a mark means yes,
