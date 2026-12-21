@@ -6339,17 +6339,10 @@ function Bags:SortSettle()
   C_Timer.After(0.2, function()
     if self.sortGen ~= gen then return end
     self.sorting = false
-    -- A sort packs the row on the settled order. The full pass packs it as well (see Rec:Pack), and a sort fires
-    -- a burst of bag updates; doing the pack here, once, is what keeps the row to one shift instead of tidying
-    -- again and again while the sort is still cascading. The grid is rearranged under the player's hand on
-    -- purpose, so the row tidying in the same frame reads as part of that gesture rather than a jump.
+    -- A sort only repaints the row: the recent places belong to the window and close on its close, never
+    -- live while the player is working in it. Refresh asks the pocket for its own pass.
     local R = ns.Recent
-    if R and R.Settle and R.args and self.frame and self.frame:IsShown() then
-      R:Settle()
-      -- The pocket draws the same list out of its own pool and keeps its places the same way, so a sort is the
-      -- same moment for it: the row tidies in one shift as part of the gesture, not once per bag update the
-      -- sort fires. Refresh asks the pocket for its own pass, which is where the settled cells are placed.
-      if R.SettlePocket then R:SettlePocket() end
+    if R and R.Refresh and R.args and self.frame and self.frame:IsShown() then
       R:Refresh()
     end
     -- The sort moved cells, so the whole grid is re-placed rather than repainted in place; the parked set

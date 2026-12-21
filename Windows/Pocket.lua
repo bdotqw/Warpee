@@ -1228,9 +1228,16 @@ function Pocket:Resume()
       local b = self.slots[i]
       if b and b.link and b.holder and b.holder:IsShown() then ns.UpdateItemButton(b) end
     end
+    local R = ns.Recent
+    local feed = (R and R.Feed) and R:Feed(self:RecentCount()) or nil
     for i = 1, (self.recMax or 0) do
       local b = self.recSlots[i]
-      if b and b.link and b.holder and b.holder:IsShown() then ns.UpdateItemButton(b) end
+      if b and b.link and b.holder and b.holder:IsShown() then
+        -- A Recent cell wears how much of its piece has arrived since it was listed: the count is read
+        -- from the row again before the paint, or the cell's guard kept the old badge after a use.
+        if feed and R.Got then b.wpeForce = R:Got(feed[i]) end
+        ns.UpdateItemButton(b)
+      end
     end
     self.paintStamp, self.paintGen, self.paintTick = bagStamp, gen, tick
   end
@@ -1833,6 +1840,8 @@ function Pocket:Close()
   self.hidden, self.exposed = nil, nil
   if self.picksFrame then self.picksFrame:Hide() end
   if self.frame then self.frame:Hide() end
+  -- The row closes its gaps on the way out, while nothing of it is on screen, the way the bags' row does.
+  if ns.Recent and ns.Recent.SettlePocket then ns.Recent:SettlePocket() end
   self.solo = nil
 end
 
