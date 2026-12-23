@@ -3103,13 +3103,11 @@ end
 -- repaints it and nothing can stick lit.
 function Bags:EmptyTileBorder(t, kind)
   if not t.edges then return end
-  -- These are cells saying how much room is left, and the plain one used to be drawn in a softer tone at
-  -- half strength -- a square whose fill is nearly invisible and whose edge went with it, so the three
-  -- read as numbers floating in the plate rather than as slots. It now wears the very colour a real empty
-  -- cell's edge wears (emptyLine), at full strength, which is what makes it read as a cell. The tinted
-  -- two keep their container's hue a shade under the item rings' 0.9: a row of free room must not outshine
-  -- the things the player came for.
-  local key, a = "emptyLine", 1
+  -- These are cells saying how much room is left, and the plain one used to wear emptyLine, which sat
+  -- fainter than the bank's free-slot tile. It now takes the bank tile's own stroke tone at full strength,
+  -- so the plain sample reads the same in both windows. The tinted two keep their container's hue a shade
+  -- under the item rings' 0.9: a row of free room must not outshine the things the player came for.
+  local key, a = "stroke", 1
   -- The quiver and the soul bag share the run's bronze: one kind of block, two captions.
   if kind == "ammo" or kind == "soul" then key, a = "ammo", 0.85
   elseif kind == "reagent" then key, a = "reagent", 0.85 end

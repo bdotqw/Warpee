@@ -628,7 +628,7 @@ end
 -- and one, raised by "Heading size" the way every other heading in the addon is. The setter and the room
 -- measured for it both read these two, so a caption can never be drawn in one face and placed in another.
 function View:CapFont() return ns.HeadSize(math.max(7, (self.fontBase or 13) - 2)) end
-function View:BandFont() return ns.HeadSize(math.max(8, (self.fontBase or 13) - 1)) end
+function View:BandFont() return ns.HeadSize(math.max(8, (self.fontBase or 13) + 1)) end
 
 function View:Label(st, i, color)
   local l = st.labels[i]
@@ -2387,10 +2387,11 @@ function View:PlanCats(st, size, cols, gap, light)
   st.planCache = { b = buckets, used = used, total = total }
   end
   local gridW = gridWidth(size, cols, gap)
-  -- The room a caption takes is measured off the first name the pass draws, rather than taken from the
-  -- density's DIV alone: the floor cannot follow "Heading size", and a name raised by it ran into the first
-  -- row of the cells under it. Nil here so the first band still reads the floor, exactly as before.
-  local capH
+  local d = ns.Density(size)
+  -- The caption row is the density's own label height plus a point, raised by "Heading size" the same way
+  -- its face is, so the name sits as close to its cells as the bags' captions do.
+  local capH = ns.HeadSize(d.labelH + 1)
+  local gapY = d.labelGap or 4
   -- The group caption sits at labelX with its caret to the left. A section caption sits at capX,
   -- flush with the left edge of its own first cell, so the name heads the items directly beneath it
   -- rather than floating off to their right. Mirrors the bags: the per-section caret is gone and
@@ -2398,9 +2399,9 @@ function View:PlanCats(st, size, cols, gap, light)
   -- eye would take for a glyph that is not there.
   local labelX = 14
   local capX = 0
-  -- The drop below a group caption before its sections start, so the band header is not crammed
-  -- against the first row of names.
-  local GHEAD_GAP = 6
+  -- The drop below a group caption before its sections start, two points as in the bags: the band
+  -- heading is already the largest line on the page, and the seam under it does the parting.
+  local GHEAD_GAP = 2
   -- Shelves like the bags: each section is only as wide as its cells need (capped at the full bank
   -- width, floored at its own caption), so several sit side by side on one row and the empty space to
   -- the right is used instead of one tall column down the middle. GUTX is the gap between neighbours on
@@ -2435,6 +2436,68 @@ function View:PlanCats(st, size, cols, gap, light)
   local function bandOpen(band)
     return not (band.key and ns.Categories:Folded(band.key))
   end
+  -- Row packing, the same rules as the bags: a section is only as wide as its cells need and never
+  -- wider for a caption, and a shelf may give its sections up to two rows so one more fits on it. The
+  -- squeeze is kept only when it saves a whole row of cells, never points alone.
+  local MAXK = 2
+  local catW = {}
+  do
+    local function colsAt(it, kk)
+      if kk <= 1 then return math.min(it.n, cols) end
+      return math.max(1, math.min(it.cols, math.ceil(it.n / kk)))
+    end
+    local function packBand(items, cnt, maxk)
+      local best, pick = {}, {}
+      best[cnt + 1] = 0
+      for i = cnt, 1, -1 do
+        local bcost, bj, bk
+        for kk = 1, maxk do
+          local x, h = 0, capH
+          for j = i, cnt do
+            local it = items[j]
+            local w = colsAt(it, math.min(kk, it.capk))
+            x = x + (j > i and GUTX or 0) + w * step - gap
+            if x > gridW + 0.5 then break end
+            local hh = capH + math.ceil(it.n / w) * step - gap
+            if hh > h then h = hh end
+            local cost = h + (j < cnt and (GUTY + best[j + 1]) or 0)
+            if not bcost or cost < bcost then bcost, bj, bk = cost, j, kk end
+          end
+        end
+        best[i], pick[i] = bcost, { bj, bk }
+      end
+      return best[1], pick
+    end
+    for bk = 1, #bands do
+      local band = bands[bk]
+      local cnt = band.to - band.from + 1
+      if cnt > 0 then
+        local items = {}
+        for i = 1, cnt do
+          local b = buckets[band.from + i - 1]
+          local n = math.max(1, b.empty and 1 or #b.slots)
+          local capk = math.floor(n / 2)
+          if capk > MAXK then capk = MAXK end
+          if capk < 1 then capk = 1 end
+          items[i] = { bi = band.from + i - 1, n = n, cols = math.min(n, cols), capk = capk }
+        end
+        local plainCost, pick = packBand(items, cnt, 1)
+        if MAXK > 1 then
+          local tightCost, tightPick = packBand(items, cnt, MAXK)
+          if tightCost <= plainCost - step then pick = tightPick end
+        end
+        local i = 1
+        while i <= cnt do
+          local p = pick[i]
+          for j = i, p[1] do
+            local it = items[j]
+            catW[it.bi] = colsAt(it, math.min(p[2], it.capk))
+          end
+          i = p[1] + 1
+        end
+      end
+    end
+  end
   local gi = 0
   for bk = 1, #bands do
     local band = bands[bk]
@@ -2450,7 +2513,7 @@ function View:PlanCats(st, size, cols, gap, light)
     if band.key then
       gi = gi + 1
       -- The band's own room grows with the points "Heading size" adds, the same way its face does.
-      local gcapH = math.max(capH or DIV, self:FontSize() + 5 + ns.HeadBoost())
+      local gcapH = math.max(capH, ns.HeadSize(d.font + 4))
       local top = shelfY
       local textY = shelfY
       local isHead = ns.Categories.IsHead(band.key)
@@ -2465,11 +2528,11 @@ function View:PlanCats(st, size, cols, gap, light)
       ns.SnapPoint(line, "TOPRIGHT", st.content, "TOPRIGHT", 0, -top)
       local seamed = (bk > 1) or (not isHead)
       line:SetShown(seamed)
-      if seamed then textY = top + 1 + DIV / 4 end
+      if seamed then textY = top + 1 + gapY end
       local glabel = self:CatGLabel(st, gi)
       local gcaret = self:CatGCaret(st, gi)
-      -- No tally on a heading: each section under it prints its own (N), so a count of sections beside
-      -- the name only repeated what the eye reads down the band. Hidden, matching the bags.
+      -- No tally on a heading: the sections under it are what the eye reads down the band, and a
+      -- count of sections beside the name only repeated them. Hidden, matching the bags.
       self:CatGCount(st, gi):Hide()
       local headH
       if isHead then
@@ -2487,7 +2550,7 @@ function View:PlanCats(st, size, cols, gap, light)
       else
         glabel:Hide()
         gcaret:Hide()
-        shelfY = textY + DIV / 4
+        shelfY = textY + gapY
         headH = math.max(9, textY - top)
       end
       local ghead = self:CatGHead(st, gi)
@@ -2507,56 +2570,51 @@ function View:PlanCats(st, size, cols, gap, light)
     local count = isEmpty and 1 or #b.slots
     if count > 0 then
       li = li + 1
-      local label = self:Label(st, li, "accent")
+      -- The sand, the content ink the bags' section captions wear; the accent is a state (hover, active)
+      -- and never a heading.
+      local label = self:Label(st, li, "ink")
+      label:SetTextColor(ns.HeadingInk("ink"))
       label:SetJustifyH("LEFT")
-      local count2 = self:CatCount(st, li)
-      -- The parenthesised tally beside the name, dim so it reads as a count not an ilvl. Empty drops it
-      -- (its free number is on the tile below); shown only from three items up on a named section.
-      local showCount = (not isEmpty) and count >= 3
-      local countW = 0
-      if showCount then
-        count2:SetText("(" .. count .. ")")
-        countW = count2:GetStringWidth()
-      else
-        count2:Hide()
-      end
-      -- Width from the cell count, but never so narrow the name is crushed to an initial. The floor is
-      -- the whole caption (indent, name up to a cap, gap, count), so a one-item section still reads its
-      -- name instead of a lone glyph; past the cap the name truncates. Mirrors the bags.
-      label:SetText(ns.Upper(b.name or ""))
-      -- Four points stand between the shelf's top edge and the name, and two more keep it clear of the cells
-      -- it heads. Measured once a pass: every caption here is set in the same face.
-      if not capH then capH = math.max(DIV, math.ceil(label:GetStringHeight() or 0) + 6) end
-      local fullNameW = label:GetStringWidth()
-      local nameCap = math.min(gridW, 6 * step)
-      local floorNeed = capX + math.min(fullNameW, nameCap) + 6 + countW
-      local capCols = math.max(1, math.ceil((floorNeed - size) / step) + 1)
-      local w = math.max(math.min(count, cols), capCols)
+      -- No tally beside a caption any more, as in the bags: the cells under it already say how many
+      -- things there are, and a parenthesised number set beside the name read as a second heading.
+      -- The pool entry is hidden on every pass rather than left alone, so a build that printed one clears it.
+      self:CatCount(st, li):Hide()
+      -- Width from the packed cell count, as in the bags: the width never grows for the caption's sake,
+      -- so a long name on a narrow section is cut with an ellipsis rather than given a column of its own.
+      local w = catW[bi] or math.min(count, cols)
       if w > cols then w = cols end
       local sw = gridWidth(size, w, gap)
-      fitBankLabel(label, b.name, sw - capX - 6 - countW)
       if shelfX > 0 and shelfX + GUTX + sw > gridW + 0.5 then
         shelfY = shelfY + shelfH + GUTY
         shelfX, shelfH = 0, 0
       end
       local sx = (shelfX == 0) and 0 or (shelfX + GUTX)
       local sy = shelfY
+      -- The caption's room, read off the shelf it actually landed on: a section with another beside
+      -- it may reach half the gutter between them, and the one that closes a shelf may use whatever
+      -- that shelf left free. Mirrors the bags, in the name's own case.
+      local beside = false
+      if bi < band.to then
+        local nx = buckets[bi + 1]
+        if nx then
+          local nw = math.min(nx.empty and 1 or #nx.slots, cols)
+          beside = (sx + sw + GUTX + gridWidth(size, nw, gap)) <= gridW + 0.5
+        end
+      end
+      local room = beside and (sw - capX + math.floor(GUTX / 2)) or (gridW - sx - capX)
+      local truncated = fitBankLabel(label, b.name, room, true)
       label:ClearAllPoints()
       -- SnapPoint like the bags: sy is a float shelf offset, so a raw SetPoint drew the caption a
-      -- fraction off the pixel grid and it read fuzzy against the crisp cells. The count rides the
-      -- label, so snapping the label carries it too.
-      ns.SnapPoint(label, "TOPLEFT", st.content, "TOPLEFT", sx + capX, -(sy + 4))
+      -- fraction off the pixel grid and it read fuzzy against the crisp cells.
+      ns.SnapPoint(label, "TOPLEFT", st.content, "TOPLEFT", sx + capX, -sy)
       label:Show()
-      if showCount then
-        count2:ClearAllPoints()
-        ns.SnapPoint(count2, "LEFT", label, "RIGHT", 6, 0)
-        count2:Show()
-      end
       -- The caption's right-click transfer handle: a drawn section (not Empty) carries its own slots so
-      -- a right click withdraws the lot to the bags. Sized to the caption row.
+      -- a right click withdraws the lot to the bags. Sized to the caption row. A truncated name also
+      -- reads out in full on hover, the same tip the bags put on their captions.
       if not isEmpty then
         local hit = self:CatHit(st, li)
         hit.wpeSlots = b.slots
+        hit.wpeFull, hit.wpeCut = b.name or "", truncated
         hit:ClearAllPoints()
         ns.SnapPoint(hit, "TOPLEFT", st.content, "TOPLEFT", sx, -sy)
         hit:SetSize(math.max(1, sw), capH)
@@ -2571,6 +2629,7 @@ function View:PlanCats(st, size, cols, gap, light)
         local tile = self:EmptyTile(st, 1)
         ns.SnapSize(tile, size, size)
         tile.count:SetText(tostring(free))
+        self:FitEmptyCount(tile, size)
         tile:ClearAllPoints()
         ns.SnapPoint(tile, "TOPLEFT", st.content, "TOPLEFT", sx, -(sy + capH))
         tile:Show()
@@ -2625,7 +2684,10 @@ function View:PlanCats(st, size, cols, gap, light)
     end
   end
   end
-  local bottom = shelfY + shelfH
+  -- Trailing air under the last shelf, as in the bags: a tile or cell sitting flush on the content's
+  -- bottom edge has its last pixel row clipped by the scroll viewport when the list scrolls (the warband's
+  -- Empty tile at the very bottom lost its lower border), so the content ends a labelGap below the last row.
+  local bottom = shelfY + shelfH + (d and d.labelGap or 4)
   for j = li + 1, #st.labels do st.labels[j]:Hide() end
   self:HideCatCounts(st, li)
   self:HideCatHits(st, li)
@@ -2654,16 +2716,18 @@ function View:CatGLine(st, i)
   return t
 end
 
+-- The group heading is structure and wears the theme's steel, the same band ink the bags' group names take;
+-- the section captions under it wear the sand. Neither is the accent, which is a state and never a heading.
 function View:CatGLabel(st, i)
   st.gLabels = st.gLabels or {}
   local fs = st.gLabels[i]
   if not fs then
-    fs = Theme:Label(st.content, 11, "azure")
+    fs = Theme:Label(st.content, 11, "band")
     fs:SetJustifyH("LEFT")
     st.gLabels[i] = fs
   end
   if self.fontPath then fs:SetFont(self.fontPath, self:BandFont(), ns.OutlineFlags()) end
-  fs:SetTextColor(Theme:C("azure"))
+  fs:SetTextColor(ns.HeadingInk("band"))
   return fs
 end
 
@@ -2739,10 +2803,11 @@ function View:CatHit(st, i)
     -- tip is shown rather than promising a move that will not happen. It is one line on the addon's own
     -- tip, the same face the rest of the window hints in, rather than the game's tooltip built for item
     -- links, which drew a single sentence the size of a paragraph.
-    ns.AddTip(b, nil, "top", function(s)
-      if not (self.bankerOpen and not self.snap and s.wpeSlots and s.wpeSlots[1]) then return nil end
-      return { { text = "Right click to move this category to your bags", color = "dim" } }
-    end)
+    ns.AddTip(b, function(s) return (s.wpeFull and s.wpeCut) and s.wpeFull or nil end, "top",
+      function(s)
+        if not (self.bankerOpen and not self.snap and s.wpeSlots and s.wpeSlots[1]) then return nil end
+        return { { text = "Right click to move this category to your bags", color = "dim" } }
+      end)
     st.catHits[i] = b
   end
   return b
@@ -3192,22 +3257,56 @@ function View:EmptyTile(st, i)
   st.emptyTiles = st.emptyTiles or {}
   local t = st.emptyTiles[i]
   if not t then
-    t = CreateFrame("Frame", nil, st.content, "BackdropTemplate")
-    ns.PixelBackdrop(t)
-    local function paint(tile)
-      ns.SetBg(tile, Theme:C("slot"))
-      ns.SetEdge(tile, Theme:C("stroke"))
+    -- A plain frame with its own fill and four 1px edge textures, not a BackdropTemplate. The client's
+    -- backdrop edges are slices cut once: when the state's content frame is hidden and shown again on a tab
+    -- switch, some slices are not redrawn and the tile came back with sides missing (1 0 1 1 and the like).
+    -- Explicit lines are their own textures and always draw, the same build the bags' free-slot samples and
+    -- ns.CatHole use. The colour keys recolour them on a theme change.
+    t = CreateFrame("Frame", nil, st.content)
+    -- The fill matches the bags' free-slot samples: the faint wash, not a solid slot plate, and its alpha rides
+    -- the tracked recolour so a theme change cannot leave it at the old brightness.
+    local bg = t:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints(t)
+    local function paintBg(x) local r, g, b = Theme:C("faint"); x:SetColorTexture(r, g, b, 0.12) end
+    paintBg(bg)
+    Theme:Track(bg, paintBg)
+    t.bg = bg
+    t.edges = {}
+    for _, side in ipairs({ "TOP", "BOTTOM", "LEFT", "RIGHT" }) do
+      local e = Theme:Rect(t, "stroke", "OVERLAY")
+      if side == "TOP" then
+        e:SetPoint("TOPLEFT", t, "TOPLEFT", 0, 0); e:SetPoint("TOPRIGHT", t, "TOPRIGHT", 0, 0)
+        ns.PixelLine(e, 1)
+      elseif side == "BOTTOM" then
+        e:SetPoint("BOTTOMLEFT", t, "BOTTOMLEFT", 0, 0); e:SetPoint("BOTTOMRIGHT", t, "BOTTOMRIGHT", 0, 0)
+        ns.PixelLine(e, 1)
+      elseif side == "LEFT" then
+        e:SetPoint("TOPLEFT", t, "TOPLEFT", 0, 0); e:SetPoint("BOTTOMLEFT", t, "BOTTOMLEFT", 0, 0)
+        ns.PixelLine(e, 1, "w")
+      else
+        e:SetPoint("TOPRIGHT", t, "TOPRIGHT", 0, 0); e:SetPoint("BOTTOMRIGHT", t, "BOTTOMRIGHT", 0, 0)
+        ns.PixelLine(e, 1, "w")
+      end
+      t.edges[#t.edges + 1] = e
     end
-    paint(t)
-    Theme:Track(t, paint)
-    local fs = Theme:Label(t, 12, "dim")
+    -- The count is white, the same text ink the bags' free-slot sample wears; dim read as a muted badge.
+    local fs = Theme:Label(t, FONT, "text")
     fs:SetPoint("CENTER")
     fs:SetJustifyH("CENTER")
     t.count = fs
     st.emptyTiles[i] = t
   end
-  if self.fontPath then t.count:SetFont(self.fontPath, math.max(7, self.fontBase or 13), ns.OutlineFlags()) end
   return t
+end
+
+-- Centre the free number in the tile and size it off the cell like a real slot's stack count, the
+-- same badge call the bags' free-slot tile makes, so it follows the cell and the stack-count badge.
+function View:FitEmptyCount(t, cell)
+  local c = t and t.count
+  if not c then return end
+  ns.SetOutlined(c, ns.BadgeSize("count", cell, ns.Badge("count")))
+  c:ClearAllPoints()
+  c:SetPoint("CENTER", t, "CENTER", 0, 0)
 end
 
 function View:HideEmptyTiles(st, from)
