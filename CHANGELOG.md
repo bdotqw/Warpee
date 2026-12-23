@@ -1,10 +1,10 @@
-## 15.1
+## 15.2
 
-- Fixed, Clear left the Recent row drawn in the pocket, and used or sold items left holes in it
-- Fixed, a character with no tracked currencies no longer redraws the whole bags a moment after every open
-- Fixed, Reset to defaults left the bags and the bank where they had been dragged
+- Fixed, items bought with currency that the merchant will take back are no longer dimmed as if they cannot be sold
+- Fixed, the Recent row in the pocket now updates its count when an item is used
+- Fixed, the bank's category view now looks the same as the bags
 
 
-- Исправлено: «Очистить» не убирало строку «Недавнее» из кармана, а использованные и проданные предметы оставляли в ней дыры
-- Исправлено: на персонаже без отслеживаемых валют сумка больше не перерисовывается целиком вскоре после каждого открытия
-- Исправлено: «Сбросить настройки» не возвращало сумки и банк туда, где они стоят по умолчанию
+- Исправлено: предметы, купленные за валюту, которые торговец примет обратно, больше не затемнены, будто их нельзя продать
+- Исправлено: количество в строке «Недавнее» в кармане теперь обновляется при использовании предмета
+- Исправлено: категорийный вид банка теперь такой же, как в сумках
