@@ -928,7 +928,7 @@ function Rec:Pack()
   return (bagMoved or pocketMoved) and true or false
 end
 
-function Rec:Apply(bags, x, top, size, gap)
+function Rec:Apply(bags, x, top, size, gap, force)
   if not (bags and bags.frame) then return 0 end
   local frame = bags.frame
   local d = ns.Density(size)
@@ -1056,7 +1056,7 @@ function Rec:Apply(bags, x, top, size, gap)
       if repaint then
         b.link = nil
       end
-      ns.UpdateItemButton(b)
+      ns.UpdateItemButton(b, force)
       if bags.ApplyToButton then bags:ApplyToButton(b) end
       if g then g:Hide() end
     else
@@ -1069,7 +1069,7 @@ function Rec:Apply(bags, x, top, size, gap)
   self:Cooldowns()
   return rowH
 end
-function Rec:Refresh()
+function Rec:Refresh(force)
   -- Each row closes up off the full pass only while its own window is hidden (see Rec:Pack): a shown window
   -- keeps its holes, and the shift happens out of sight when that window closes.
   self:Pack()
@@ -1090,12 +1090,12 @@ function Rec:Refresh()
     local favOn = (fav and fav.Enabled and fav:Enabled()) and true or false
     bags.listGap = (bags.recentH > 0 and favOn) and 8 or 0
     bags.favH = (fav and fav.Apply and fav:Apply(bags, a.x, a.top + bags.recentH + bags.listGap,
-                                                 a.size, a.gap)) or 0
+                                                 a.size, a.gap, force)) or 0
     if bags.favH == 0 then bags.listGap = 0 end
     if bags.SyncRows then bags:SyncRows() end
   end
   if live then
-    self:Apply(a.bags, a.x, a.top, a.size, a.gap)
+    self:Apply(a.bags, a.x, a.top, a.size, a.gap, force)
   else
     -- A window that is closed keeps taking uses -- the action bar, a macro, a vendor visit -- and each of
     -- those leaves a gap the row would otherwise reveal the moment it opens. Closing them here, off screen,

@@ -396,9 +396,11 @@ end
 -- bag -- the most expensive single thing a warm open does -- and this reads one slot per
 -- pin instead. A slot's item only changes with a bag event, which is exactly when the index is marked
 -- dirty, so a pin whose slot now holds something else (the potion was used, the piece was moved) answers
--- no and the sweep follows. A key pin is proven by its id alone: the cell is painted live from that slot,
--- so it shows whatever the bag holds there either way. A pin the bags do not hold at all cannot be proven
--- absent without the sweep, and it takes it.
+-- no and the sweep follows. A bare id pin is proven by its id alone: the cell is painted live from that slot,
+-- so it shows whatever the bag holds there either way. An exact pin names one copy, so it is proven by that
+-- copy's own key: an upgrade rewrites the bonus ids in place, and a twin of the same id in another slot must
+-- not vouch for it. A pin the bags do not hold at all cannot be proven absent without the sweep, and it
+-- takes it.
 local function indexHolds()
   -- The Recent row is a list of its own and moves without a bag changing: an item used up leaves it and a
   -- new one takes its place. Each of its cells remembers the slot it was drawn from, so the answer the list
@@ -429,19 +431,31 @@ local function indexHolds()
   for i = 1, Pocket:Count() do
     local pin = list[i]
     if pin then
-      local id = ns.ItemStubID(pin)
-      local bag = id and pins.idBag and pins.idBag[id]
-      local slot = bag and pins.idSlot and pins.idSlot[id]
-      if slot then
-        if get(bag, slot) ~= id then return false end
-      elseif not (id and pins.wornKey
-                  and (pins.wornKey[tostring(id)]
-                       or (ns.ItemKey and pins.wornKey[ns.ItemKey(pin) or false]))) then
-        -- Not in a bag the sweep found it in and not on the body either: a pin the player no longer carries,
-        -- and only the sweep can say whether the bags hold it somewhere else. The worn half is keyed both
-        -- ways -- by the bare id and by the folded key (see addWorn in ItemButton) -- because a pin may be
-        -- held as either.
-        return false
+      if type(pin) == "string" then
+        local k = ns.ItemKey and ns.ItemKey(pin)
+        local bag = k and pins.keyBag and pins.keyBag[k]
+        local slot = bag and pins.keySlot and pins.keySlot[k]
+        if slot then
+          local info = C_Container.GetContainerItemInfo
+                       and C_Container.GetContainerItemInfo(bag, slot)
+          if not (k and info and ns.ItemKey(info.hyperlink) == k) then return false end
+        elseif not (k and pins.wornKey and pins.wornKey[k]) then
+          -- The body answers only for the exact key: a worn twin with the same id and another bonus list is
+          -- another copy. Anything else takes the sweep, which can adopt the copy the upgrade left behind.
+          return false
+        end
+      else
+        local id = ns.ItemStubID(pin)
+        local bag = id and pins.idBag and pins.idBag[id]
+        local slot = bag and pins.idSlot and pins.idSlot[id]
+        if slot then
+          if get(bag, slot) ~= id then return false end
+        elseif not (id and pins.wornKey and pins.wornKey[tostring(id)]) then
+          -- Not in a bag the sweep found it in and not on the body either: a pin the player no longer carries,
+          -- and only the sweep can say whether the bags hold it somewhere else. A bare id pin is keyed by the
+          -- bare id on the worn half (see addWorn in ItemButton).
+          return false
+        end
       end
       any = true
     end
@@ -451,7 +465,7 @@ end
 
 local function scan(full)
   if not keyDirty then return end
-  if not (full or wornDirty) then
+  if not (full or wornDirty or listDirty) then
     -- The same bag as the last sweep is the cheapest proof there is, and the common one: opening and closing
     -- the window moves nothing, so no slot is read at all.
     if indexFresh() or indexHolds() then
@@ -649,11 +663,17 @@ end
 -- item picked up or mid-move desaturates like the grid cell it tracks. Both cell pools (pinned and the
 -- recent row) bind a real (pkBag, pkSlot); scan both and grey the one that matches.
 function Pocket:RefreshLock(bag, slot)
+  if not (self.frame and self.frame:IsShown()) then
+    -- A lock that changes while the pocket is shut is asked again when the window opens (Resume).
+    self.openLocks = self.openLocks or {}
+    self.openLocks[bag * 1000 + slot] = true
+    return
+  end
+  -- The same slot can be drawn in a pinned cell and in the Recent row: both grey, not just the first.
   for _, pool in ipairs({ self.slots, self.recSlots }) do
     for _, b in pairs(pool) do
       if b and b.pkBag == bag and b.pkSlot == slot and b.holder and b.holder:IsVisible() then
         ns.UpdateItemLock(b)
-        return
       end
     end
   end
@@ -1171,7 +1191,8 @@ end
 -- since Clear is not a bag event at all; whether the row can still draw a place -- the list keeps a cell past its
 -- piece, so that answer, and not the cell's going, is what folds the band (see Features/Recent.lua, Rec:Holds);
 -- and how many times the row has been packed, since a place that closed up is a different picture with the same
--- cells in it (see Features/Recent.lua, Rec:Pack).
+-- cells in it (see Features/Recent.lua, Rec:Pack); and whether the row is switched on for the pocket at all,
+-- since the switch shows or hides the caption, cells and strip without any bag or list moving.
 function Pocket:LayoutSig()
   local Bags = ns.Bags
   local d = ns.Density(pocketSize())
@@ -1187,6 +1208,7 @@ function Pocket:LayoutSig()
     tostring(R and R.listGen or 0),
     tostring((R and R.Holds and R:Holds()) and true or false),
     tostring(R and R.orderGen or 0),
+    tostring((R and R.PocketOn and R:PocketOn()) and true or false),
   }, ":")
 end
 
@@ -1202,12 +1224,24 @@ function Pocket:NeedsLayout()
     -- A bag event is not a change of picture. With every pin proven to still sit in the slot the last
     -- pass drew it in, this open stands as it stood, and the cells answer for their own facts in Resume
     -- -- a merged stack moves a badge, and that paint reads the slot without placing anything.
-    if wornDirty or not (indexFresh() or indexHolds()) then return true end
+    -- A written pin list is a change of picture itself: a cleared cell has to be taken down and an added
+    -- one placed, whatever the pins left prove about the slots they sat in.
+    if listDirty or wornDirty or not (indexFresh() or indexHolds()) then return true end
     indexHeld()
   end
   local n, m = self:Cols() * self:Rows(), self:RecentCount()
   if (self.warmed or 0) < n or (self.recWarmed or 0) < m then return true end
   return self.openSig ~= self:LayoutSig()
+end
+
+-- Draw the new-item glow on the pinned cells that carry a slot: the glow is the one badge that moves
+-- without a paint, so a changed flag has to be handed to the cells directly. Hidden, the open asks again.
+function Pocket:RefreshNewItems()
+  if not (self.frame and self.frame:IsShown()) then self.openNew = true; return end
+  for i = 1, (self.max or 0) do
+    local b = self.slots[i]
+    if b and b.holder and b.holder:IsShown() then ns.SyncNewItem(b) end
+  end
 end
 
 -- A warm open: every cell still holds the piece it was given and stands where it stood, so the picture is already
@@ -1221,25 +1255,68 @@ function Pocket:Resume()
   --
   -- One guard over the whole loop: the cells are read only when the bag or an answer really moved since the
   -- last paint. A merge arrives with a bag event, a dropped answer with a new verdict generation, and the
-  -- open-and-shut the player repeats a hundred times a session moves neither -- so it paints nothing.
-  local gen, tick = ns.VerdictGen or 0, ns.VerdictTick or 0
-  if self.paintStamp ~= bagStamp or self.paintGen ~= gen or self.paintTick ~= tick then
+  -- open-and-shut the player repeats a hundred times a session moves neither -- so it paints nothing. A
+  -- vendor mark or lock clears every cell's cached link and moves the paint generation, and that repaint has
+  -- to reach the pocket as well even though no bag event arrived.
+  if self.openNew then
+    self.openNew = nil
     for i = 1, (self.max or 0) do
       local b = self.slots[i]
-      if b and b.link and b.holder and b.holder:IsShown() then ns.UpdateItemButton(b) end
+      if b and b.holder and b.holder:IsShown() then ns.SyncNewItem(b) end
     end
-    local R = ns.Recent
-    local feed = (R and R.Feed) and R:Feed(self:RecentCount()) or nil
-    for i = 1, (self.recMax or 0) do
-      local b = self.recSlots[i]
-      if b and b.link and b.holder and b.holder:IsShown() then
-        -- A Recent cell wears how much of its piece has arrived since it was listed: the count is read
-        -- from the row again before the paint, or the cell's guard kept the old badge after a use.
-        if feed and R.Got then b.wpeForce = R:Got(feed[i]) end
-        ns.UpdateItemButton(b)
+  end
+  if self.openLocks then
+    for key in pairs(self.openLocks) do
+      local bag, slot = math.floor(key / 1000), key % 1000
+      for _, pool in ipairs({ self.slots, self.recSlots }) do
+        for _, b in pairs(pool) do
+          if b and b.pkBag == bag and b.pkSlot == slot then ns.UpdateItemLock(b) end
+        end
       end
     end
-    self.paintStamp, self.paintGen, self.paintTick = bagStamp, gen, tick
+    self.openLocks = nil
+  end
+  local gen, tick, paint = ns.VerdictGen or 0, ns.VerdictTick or 0, ns.PaintGen or 0
+  local links = self.paintLinks
+  local all = self.paintDirty or self.paintStamp ~= bagStamp or self.paintGen ~= gen
+              or self.paintTick ~= tick or self.paintLink ~= paint
+  if links or all then
+    local force = self.paintForce
+    self.paintLinks, self.paintDirty, self.paintForce = nil, nil, nil
+    local R = ns.Recent
+    local feed = (R and R.Feed) and R:Feed(self:RecentCount()) or nil
+    for i = 1, (self.max or 0) do
+      local b = self.slots[i]
+      if b and b.holder and b.holder:IsShown() then
+        local hit = all
+        if not hit then
+          local link = b.link
+          hit = link and links[link]
+          if hit then b.link = nil end
+        end
+        if hit then ns.UpdateItemButton(b, force) end
+      end
+    end
+    for i = 1, (self.recMax or 0) do
+      local b = self.recSlots[i]
+      if b and b.holder and b.holder:IsShown() then
+        local hit = all
+        if not hit then
+          local link = b.link
+          hit = link and links[link]
+          if hit then b.link = nil end
+        end
+        if hit then
+          -- A Recent cell wears how much of its piece has arrived since it was listed: the count is read
+          -- from the row again before the paint, or the cell's guard kept the old badge after a use.
+          if feed and R and R.Got then b.wpeForce = R:Got(feed[i]) end
+          ns.UpdateItemButton(b, force)
+        end
+      end
+    end
+    if all then
+      self.paintStamp, self.paintGen, self.paintTick, self.paintLink = bagStamp, gen, tick, paint
+    end
   end
   self:Cooldowns()
   self:ApplySearch()
@@ -1318,6 +1395,8 @@ function Pocket:Layout()
   -- full on every Layout -- and Layout runs on each bag event while the pocket is open.
   local repaint = self.paintKey ~= gen
   self.paintKey = gen
+  local force, syncNew = self.paintForce, self.openNew
+  self.openNew = nil
 
   local R = ns.Recent
   local recOn = (R and R:PocketOn()) and true or false
@@ -1374,7 +1453,7 @@ function Pocket:Layout()
         if repaint then
           b.link = nil
         end
-        ns.UpdateItemButton(b)
+        ns.UpdateItemButton(b, force)
         if g then g:Hide() end
       else
         if b then b.holder:Hide(); b.pkBag, b.wpeForce = nil, nil end
@@ -1447,7 +1526,8 @@ function Pocket:Layout()
         if repaint then
           b.link = nil
         end
-        ns.UpdateItemButton(b)
+        ns.UpdateItemButton(b, force)
+        if syncNew then ns.SyncNewItem(b) end
         if g then g:Hide() end
       else
         if b then b.holder:Hide(); b.pkBag = nil end
@@ -1496,7 +1576,9 @@ function Pocket:Layout()
   -- paint marks go with it: this pass repainted every live cell, so a Resume under the same bag has nothing
   -- left to read.
   self.openSig = self:LayoutSig()
-  self.paintStamp, self.paintGen, self.paintTick = bagStamp, ns.VerdictGen or 0, ns.VerdictTick or 0
+  self.paintStamp, self.paintGen, self.paintTick, self.paintLink =
+    bagStamp, ns.VerdictGen or 0, ns.VerdictTick or 0, ns.PaintGen or 0
+  self.paintDirty, self.paintLinks, self.paintForce, self.openNew, self.openLocks = nil, nil, nil, nil, nil
   ns.SnapWindowSoon(w)
 end
 
@@ -1762,6 +1844,35 @@ function Pocket:Soon()
   later()
 end
 
+-- Repaint the cells holding one of these links, and no others: a verdict that lands late changes only the
+-- red ring on the cells that carry the piece (see ns.PaintVerdicts).
+function Pocket:RepaintLinks(links)
+  if not links then return 0 end
+  local painted = 0
+  local bags = ns.Bags
+  local filters = bags and bags.frame and bags.frame:IsShown() and not bags.snap and bags.filters or nil
+  for _, pool in ipairs({ self.slots, self.recSlots }) do
+    for _, b in pairs(pool) do
+      local link = b.link
+      if link and links[link] and b.holder and b.holder:IsShown() then
+        b.link = nil
+        if select(2, ns.UpdateItemButton(b)) then painted = painted + 1 end
+        if bags and bags.ApplyToButton then bags:ApplyToButton(b, filters, true) end
+      end
+    end
+  end
+  return painted
+end
+
+-- Repaint every cell off its slot. A bag event is not the only thing a cell shows: an item-level rescale
+-- across the timewalking boundary (force, because the guard does not compare that number) or a changed bag
+-- total before the delayed update lands. A hidden pocket keeps the mark for its open (Resume).
+function Pocket:RepaintCells(force)
+  self.paintDirty = true
+  if force then self.paintForce = true end
+  self:Refresh()
+end
+
 function Pocket:Refresh()
   keyDirty = true
   if not (self.frame and self.frame:IsShown()) then return end
@@ -1916,6 +2027,9 @@ function Pocket:Unhold(list)
   if h.pl and h.pb and ns.PlaceRect then
     ns.PlaceRect(w, "pocketPos", nil, h.pl + dx, h.pb + dy)
   end
+  -- The window stood hidden while the list was up: whatever moved behind it was skipped, and the queued
+  -- badges (glow, locks, late verdicts) wait for the same warm pass that answers the skipped events.
+  self:Refresh()
 end
 
 function Pocket:Hotkey()
@@ -1932,6 +2046,8 @@ end
 function Pocket:Apply()
   if not self:Enabled() then self:Close(); return end
   self:Refresh()
+  -- The padlock pose is a profile setting and the warm Refresh leaves the header where it stood.
+  if self.lockBtn then self.lockBtn:Repaint() end
 end
 
 -- Bindings.xml is picked up by the client from the addon folder on its own. Listing it
@@ -1994,7 +2110,7 @@ ev:RegisterEvent("ITEM_CHANGED")
 pcall(ev.RegisterEvent, ev, "ITEM_DATA_LOAD_RESULT")
 ev:SetScript("OnEvent", function(_, event, a1, a2)
   if event == "ITEM_CHANGED" then
-    if ns.PinRetarget(Pocket:List(), Pocket:Count(), a1, a2) then later() end
+    if ns.PinRetarget(Pocket:List(), Pocket:Count(), a1, a2) then later(true) end
     return
   end
   if event == "ITEM_DATA_LOAD_RESULT" then

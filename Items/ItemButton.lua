@@ -2160,7 +2160,7 @@ local function bagTotal(info, count)
   return all
 end
 
-function ns.UpdateItemButton(b)
+function ns.UpdateItemButton(b, force)
   local bagID, slot = b.wpeBagID, b:GetID()
   local info = C_Container.GetContainerItemInfo(bagID, slot)
   local link = info and (info.hyperlink or info.iconFileID) or false
@@ -2271,6 +2271,7 @@ function ns.UpdateItemButton(b)
       -- that disagrees with the verdict is a reason to draw the cell again.
       why = "verdict"
     elseif b.meta and b.meta.isGear and b.wpeSetEpoch ~= Sets.epoch then why = "outfit"
+    elseif force then why = "force"
     end
   end
   if not why then
@@ -3644,47 +3645,50 @@ function ns.PinScan(list, n, t)
         end
       end
     end
-    return
-  end
-  -- Read the equipment half from the links first: a slot with no link has no item to describe, so it is not
-  -- read at all, and the links are the signature of the whole answer. ItemLocation is made once and re-pointed,
-  -- not made per slot; it is the expensive object of this loop.
-  local slots, anyWorn = {}, false
-  for slot = 1, 19 do
-    local link = inv("player", slot)
-    slots[slot] = link or ""
-    if link then anyWorn = true end
-  end
-  if not anyWorn then return end
-  local sig = tostring(Sets.epoch or 0) .. "|" .. tostring(ns.Badge and ns.Badge("outfit").on)
-              .. "|" .. table.concat(slots, "|")
-  if wornCache.sig == sig then
-    wornKey, wornIlvl, wornSet = wornCache.key, wornCache.ilvl, wornCache.set
-    t.wornKey, t.wornIlvl, t.wornSet = wornKey, wornIlvl, wornSet
-    wornKeys = wornCache.byID
-    for k, stub in pairs(wornCache.stub) do
-      if not stubFor[k] then stubFor[k] = stub end
-    end
   else
-    local loc = ItemLocation and ItemLocation.CreateEmpty and ItemLocation:CreateEmpty()
+    -- Read the equipment half from the links first: a slot with no link has no item to describe, so it is not
+    -- read at all, and the links are the signature of the whole answer. ItemLocation is made once and
+    -- re-pointed, not made per slot; it is the expensive object of this loop.
+    local slots, anyWorn = {}, false
     for slot = 1, 19 do
-      local link = slots[slot]
-      if link ~= "" then
-        local lvl, set
-        if loc then
-          loc:SetEquipmentSlot(slot)
-          lvl = C_Item.GetCurrentItemLevel and C_Item.GetCurrentItemLevel(loc)
-          set = ns.OutfitLabel(loc, tonumber(link:match("item:(%d+)")))
+      local link = inv("player", slot)
+      slots[slot] = link or ""
+      if link then anyWorn = true end
+    end
+    if anyWorn then
+      local sig = tostring(Sets.epoch or 0) .. "|" .. tostring(ns.Badge and ns.Badge("outfit").on)
+                  .. "|" .. table.concat(slots, "|")
+      if wornCache.sig == sig then
+        wornKey, wornIlvl, wornSet = wornCache.key, wornCache.ilvl, wornCache.set
+        t.wornKey, t.wornIlvl, t.wornSet = wornKey, wornIlvl, wornSet
+        wornKeys = wornCache.byID
+        for k, stub in pairs(wornCache.stub) do
+          if not stubFor[k] then stubFor[k] = stub end
         end
-        addWorn(link, lvl, set)
+      else
+        local loc = ItemLocation and ItemLocation.CreateEmpty and ItemLocation:CreateEmpty()
+        for slot = 1, 19 do
+          local link = slots[slot]
+          if link ~= "" then
+            local lvl, set
+            if loc then
+              loc:SetEquipmentSlot(slot)
+              lvl = C_Item.GetCurrentItemLevel and C_Item.GetCurrentItemLevel(loc)
+              set = ns.OutfitLabel(loc, tonumber(link:match("item:(%d+)")))
+            end
+            addWorn(link, lvl, set)
+          end
+        end
+        wornCache.sig = sig
+        wornCache.key, wornCache.ilvl, wornCache.set = wornKey, wornIlvl, wornSet
+        wornCache.byID = wornKeys
+        wipe(wornCache.stub)
+        for k, stub in pairs(stubFor) do wornCache.stub[k] = stub end
       end
     end
-    wornCache.sig = sig
-    wornCache.key, wornCache.ilvl, wornCache.set = wornKey, wornIlvl, wornSet
-    wornCache.byID = wornKeys
-    wipe(wornCache.stub)
-    for k, stub in pairs(stubFor) do wornCache.stub[k] = stub end
   end
+  -- The body is only half the scan. An upgrade in the bags, or a copy that changed while nothing is worn,
+  -- still has to reach the adoption below; the worn tables are simply empty when that half was not read.
   if not byKey then return end
   -- Second chance for a pin whose exact copy is nowhere: an upgrade, a gem or an enchant
   -- rewrites the bonus ids, and ITEM_CHANGED is not proven to arrive for every one of them.

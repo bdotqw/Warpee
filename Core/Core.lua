@@ -72,10 +72,10 @@ local DEFAULTS = {
   -- rows read as a block. X is the wider of the two (10): the captions of two sections are what the gap
   -- actually separates, and at 8 a long name ran close enough to its neighbour to read as one run of
   -- letters. Width costs nothing here -- a shelf holds the same sections at 8 and at 40, since it is the
-  -- sections' own widths that decide a break -- while Y is height paid on every shelf, so Y stays at 6.
-  -- A player overrides either from its own slider, and a save that already carried the old single gap
-  -- seeds both.
-  catGapX = 10, catGapY = 6,
+  -- sections' own widths that decide a break -- while Y is height paid on every shelf; it shipped at 6
+  -- and now matches X at 10. A player overrides either from its own slider, and a save that already carried
+  -- the old single gap seeds both.
+  catGapX = 10, catGapY = 10,
   catCombine = true,
   -- Drag a piece onto a section in the grouped view to pin it there. "off" keeps a bag drag meaning only
   -- "put it down" (the editor is the sole way to pin); "alt" pins only while Alt is held, so an ordinary
@@ -381,13 +381,21 @@ function ns.FillOutOfTime()
   return (GetTimePreciseSec() - lastEntry) > cap
 end
 
-local function repaintItems()
+local function repaintItems(force)
   -- The pools are not wiped here any more. The paint guard compares the verdict ring itself now, so a cell
   -- whose ring did not move answers from its key and costs no read: wiping every link in every pool was what
   -- made the first open after an item-cache event repaint all of its cells. A window that is shut still
   -- answers through Bags:Resume, which walks the cells and lets the same guard decide which ones moved.
-  if Bags.frame and Bags.frame:IsShown() then Bags:Layout() else Bags.openPaint = true end
+  if Bags.frame and Bags.frame:IsShown() then
+    Bags:Layout(nil, nil, force)
+  else
+    Bags.openPaint = true
+    if force then Bags.openForce = true end
+  end
   if ns.Bank then ns.Bank:Repaint() end
+  -- The pocket shows the same facts and hears none of the events above on its own: requirements, the
+  -- timewalking rescale, a cast finishing and an item changing in place all land here.
+  if ns.Pocket and ns.Pocket.RepaintCells then ns.Pocket:RepaintCells(force) end
   -- The guild bank paints the same rings off the same verdicts, and it is the one window the two
   -- passes above cannot reach: an item whose scan had to wait got its border only the next time
   -- the slots happened to be painted, which in practice meant once it was moved.
@@ -395,18 +403,22 @@ local function repaintItems()
   if gb and gb.PaintSlots and f and f:IsShown() then ns.Guard("guild bank paint", gb.PaintSlots, gb) end
 end
 
-local repaintQ
--- Difficulty at the last world entry, and the time an item-targeting spell was last on the
--- cursor: both let a later branch tell a real transition from an ordinary one. See PLAYER_ENTERING_WORLD
--- (timewalking rescale) and UNIT_SPELLCAST_SUCCEEDED (a lockbox or a mill/prospect cast finishing).
-local lastDifficulty
+local repaintQ, repaintForce
+-- Difficulty, instance type and instance id at the last world entry, and the time an item-targeting spell
+-- was last on the cursor: both let a later branch tell a real transition from an ordinary one. See
+-- PLAYER_ENTERING_WORLD (timewalking rescale) and UNIT_SPELLCAST_SUCCEEDED (a lockbox or a mill/prospect
+-- cast finishing).
+local lastDifficulty, lastKind, lastTWInstance
 local lastItemSpell = 0
-local function repaintSoon()
+local function repaintSoon(force)
+  if force then repaintForce = true end
   if repaintQ then return end
   repaintQ = true
   C_Timer.After(0.05, function()
     repaintQ = nil
-    repaintItems()
+    local forced = repaintForce
+    repaintForce = nil
+    repaintItems(forced)
   end)
 end
 
@@ -442,6 +454,17 @@ function ns.PaintVerdicts(links)
       -- costs one walk of the pools and the pass that draws the window on the next open repaints them; without
       -- it the guard inside the paint found every key unchanged and the stale ring stayed until a move.
       bank:Repaint()
+    end
+  end
+  local pocket = ns.Pocket
+  if pocket and pocket.frame then
+    if pocket.frame:IsShown() and pocket.RepaintLinks then
+      painted = painted + (pocket:RepaintLinks(links) or 0)
+    else
+      -- The pocket is shut: keep the links for its open, the way the bags keep theirs (Pocket:Resume).
+      local pending = pocket.paintLinks
+      if type(pending) ~= "table" then pending = {}; pocket.paintLinks = pending end
+      for link in pairs(links) do pending[link] = true end
     end
   end
   -- The guild bank draws the same rings off the same verdicts: it has no pool of cells to hand a link
@@ -1100,6 +1123,7 @@ local function onNewItems()
   if Bags.newOnTop and not Bags.snap and Bags.ArrangeNew then Bags:ArrangeNew() end
   Bags:RefreshNewItems()
   if ns.Bank then ns.Bank:RefreshNewItems() end
+  if ns.Pocket and ns.Pocket.RefreshNewItems then ns.Pocket:RefreshNewItems() end
 end
 
 local function onQuests(event, a1)
@@ -1128,16 +1152,25 @@ local function onWorldEntered()
   -- so a stamp there wrote that zero over the number the store had, and the gold list lost the
   -- character. A couple of beats after the world is up the read is the player's real purse.
   ns.Vault:QueueGold(2)
-  -- Timewalking rescales every equippable item to the event's level, and the number changes at the
-  -- instance boundary with no BAG_UPDATE behind it. GetCurrentItemLevel is read live per paint, so a
-  -- window left open across the zone-in kept the outside ilvl on its cells. Difficulty 33 is
-  -- Timewalking; repaint only when that boundary is actually crossed, not on every loading screen.
-  local diff = GetDungeonDifficultyID and GetDungeonDifficultyID()
-  if diff ~= lastDifficulty then
-    local twNow, twWas = (diff == 33), (lastDifficulty == 33)
-    lastDifficulty = diff
-    if twNow ~= twWas then repaintSoon() end
+  -- Timewalking raids scale the character's gear down to the raid's level, and the item level a cell
+  -- reads changes at the instance boundary with no BAG_UPDATE behind it. GetCurrentItemLevel is read
+  -- live per paint, so a window left open across the zone-in kept the outside ilvl on its cells.
+  -- Timewalking dungeons scale the dungeon up to the player and leave gear alone, so only the raid
+  -- difficulties rescale it: 33 is the raid difficulty, 151 its LFR form, and the raid type is kept as
+  -- a second read in case the client reports a raid under the party id 24. The instance's own values
+  -- are the read: the dungeon and raid difficulty preferences are separate settings and need not say
+  -- Timewalking while inside either, and two different raids can scale gear to different levels.
+  local diff, kind, inst = 0, nil, 0
+  if GetInstanceInfo then
+    local _, it, d, _, _, _, _, id = GetInstanceInfo()
+    diff, kind, inst = d or 0, it, id or 0
   end
+  local function twRaid(d, t)
+    return d == 33 or d == 151 or (d == 24 and t == "raid")
+  end
+  local twNow, twWas = twRaid(diff, kind), twRaid(lastDifficulty, lastKind)
+  if twNow ~= twWas or (twNow and inst ~= lastTWInstance) then repaintSoon(true) end
+  lastDifficulty, lastKind, lastTWInstance = diff, kind, twNow and inst or nil
 end
 
 local function onCastBegan()

@@ -820,7 +820,7 @@ function Bags:Build()
   self.sortBtn = sort
 
   local gear = ns.GearButton(f, close, HB)
-  gear.iconPct = 78
+  gear.iconPct = 70
   self.gearBtn = gear
 
   local bagsToggle = ns.CreateGlyphButton(f, "", HB, "icon")
@@ -1601,7 +1601,7 @@ function Bags:Restyle()
   end
 end
 
-function Bags:Layout(capture, light)
+function Bags:Layout(capture, light, force)
   applyDensity(self.iconSize)
   -- Cleared here as well as around the dim call below: a pass that took an error between the two must not
   -- leave the next interaction edge thinking a full pass is still in flight.
@@ -1631,6 +1631,9 @@ function Bags:Layout(capture, light)
   if not light then
     self:AnchorHeader()
   end
+  -- A forced repaint (the timewalking rescale, an item-cache reset) asks every cell to answer again even
+  -- when its own facts still read the same; a light pass moves points and leaves the paint for the full pass.
+  local forcePaint = (not light) and (force or self.openForce) or nil
   -- New-on-top keeps new pieces physically at the far end of their bag, so the plain grid draws them there
   -- with no display remap. The move pump is kicked here too, so opening the window tidies any arrivals that
   -- landed while it was shut. In the grouped view the sections own the order, so it does not run there.
@@ -1692,13 +1695,13 @@ function Bags:Layout(capture, light)
     if self.listLine then self.listLine:Hide() end
     self.recentH, self.favH, self.listGap = 0, 0, 0
   else
-    self.recentH = ns.Recent and ns.Recent:Apply(self, PAD, self:BaseTop(), size, gap) or 0
+    self.recentH = ns.Recent and ns.Recent:Apply(self, PAD, self:BaseTop(), size, gap, forcePaint) or 0
     -- Only a row that is actually there earns the seam: an empty Recent with Favorites under it
     -- would otherwise spend eight points on air above the caption.
     local favOn = (ns.Fav and ns.Fav.Enabled and ns.Fav:Enabled()) and true or false
     self.listGap = (self.recentH > 0 and favOn) and 8 or 0
     self.favH = ns.Fav and ns.Fav:Apply(self, PAD, self:BaseTop() + self.recentH + self.listGap,
-                                        size, gap) or 0
+                                        size, gap, forcePaint) or 0
     if self.favH == 0 then self.listGap = 0 end
     self:PlaceListLine()
   end
@@ -1725,6 +1728,23 @@ function Bags:Layout(capture, light)
     if not self.snap then return bagKind(bag) end
     local rec = ns.Vault and ns.Vault.Bag and ns.Vault:Bag("bags", bag)
     return rec and ns.BagItemKind and ns.BagItemKind(rec.id) or nil
+  end
+
+  -- Read for every bag before either view places a cell. The grouped view files by category and never walks
+  -- the bags as blocks, yet its cells wear the same rings, so a quiver, a soul bag or a trade bag swapped in
+  -- while the window was shut has to move the cell keys there too. Read once per bag, never per cell.
+  for _, bag in ipairs(ns.playerBags) do
+    local run = (ns.IsForever and not self.snap) and bagRun(bag)
+    runOf[bag] = run
+    kindOf[bag] = run or ringKind(bag)
+  end
+  -- What stood in each bag slot when the pass last drew it: a same-size swap while the window was shut keeps
+  -- the box and the slot counts but changes the caption and the run, so the open compares this identity too.
+  if not light and not self.snap then
+    local ids = {}
+    for _, bag in ipairs(ns.playerBags) do ids[bag] = bagItemID(bag) or false end
+    ids[ns.reagentBag] = bagItemID(ns.reagentBag) or false
+    self.bagIDs = ids
   end
 
   local function place(bag, slot, x, y, forceCount)
@@ -1803,7 +1823,7 @@ function Bags:Layout(capture, light)
     if self.snap then
       ns.PaintVaultButton(b, ns.Vault:Slot("bags", bag, slot), bag, forceCount, kind)
     else
-      ns.UpdateItemButton(b)
+      ns.UpdateItemButton(b, forcePaint)
     end
     self.byKey[bag * 1000 + slot] = b
   end
@@ -1906,14 +1926,7 @@ function Bags:Layout(capture, light)
       -- bag takes part in neither. The bag keeps its recorded slot count, since every other pass over the
       -- bags reads that table.
       -- Retail has no such bag to look for, so the question is not even asked there.
-      -- A snapshot draws another character's bags, and it draws no run of its own: read here, the run would
-      -- be the player's own live bag's, and a cell filed under a block a snapshot never makes is a cell the
-      -- window loses. So the runs are a live question, and a snapshot asks only what its bags were made for.
-      local run = (ns.IsForever and not self.snap) and bagRun(bag)
-      runOf[bag] = run
-      -- The ring these cells wear is the run's or the trade's, and swapping a bag for one of another kind
-      -- moves neither the slot nor the cells, so the cell key needs to see this as well as the run.
-      kindOf[bag] = run or ringKind(bag)
+      local run = runOf[bag]
       if not (run and hideAmmo) then
         total = total + num
         used = used + self:Taken(bag)
@@ -2171,6 +2184,8 @@ function Bags:Layout(capture, light)
   self:CurrencyPlace(size, gap, self.viewH or gridH)
   if self.bagWindow and self.bagWindow:IsShown() then self:LayoutBagWindow() end
   self:UpdateMeta()
+  local queuedNew, queuedCool = self.openNew, self.openCool
+  self.openNew, self.openCool = nil, nil
   self:ApplySearch()
   -- What this pass leaves the dim rules answering, kept on the window. An edge that arrives after it with
   -- the same answer has nothing to draw, and that second pass is exactly what a cold open paid twice: the
@@ -2182,7 +2197,12 @@ function Bags:Layout(capture, light)
   -- A full pass repaints everything it deferred while the window was shut, so every deferred flag is
   -- answered by it.
   self.openSig = self:LayoutSig()
-  self.openPaint, self.openNew, self.openQuests, self.openCool, self.openLocks = nil, nil, nil, nil, nil
+  self.openPaint, self.openQuests, self.openLocks, self.openForce = nil, nil, nil, nil
+  -- A new-item glow or a cooldown queued while the window was shut is not part of the paint guard: an
+  -- unchanged cell takes its early return and would never read either. Answer them here instead, after the
+  -- pass has placed the cells; while hidden they queue themselves again for the open.
+  if queuedNew then self:RefreshNewItems() end
+  if queuedCool then self:RefreshCooldowns() end
   self:RefreshHoverTip()
 end
 
@@ -2208,10 +2228,12 @@ function Bags:LayoutSig()
   }, ":")
 end
 
--- A bag that grew or shrank while the window was shut re-flows every cell after it, which only the full
--- pass can do. The read is the container's own slot count -- the same call the pass makes.
+-- A bag that grew, shrank or was swapped for another while the window was shut changes the block it makes or
+-- the caption it carries, which only the full pass can do. The count is the container's own; the identity is
+-- the item standing in the bag slot, so a same-size swap still re-reads the names, runs and block grouping.
 function Bags:SlotsMoved()
   local have = self.bagSlots or {}
+  local ids = self.bagIDs or {}
   -- A container the last pass never recorded is not a container that moved. The grouped view records none of
   -- them -- its plan is filed by the category list and never walks the bags as blocks -- and reading a missing
   -- entry as zero made every grouped open answer "a bag grew": the full pass, forever, which is the whole of
@@ -2220,9 +2242,13 @@ function Bags:SlotsMoved()
   for _, bag in ipairs(ns.playerBags) do
     local was = have[bag]
     if was ~= nil and was ~= (C_Container.GetContainerNumSlots(bag) or 0) then return true end
+    local wasId = ids[bag]
+    if wasId ~= nil and wasId ~= (bagItemID(bag) or false) then return true end
   end
   local reg = have[ns.reagentBag]
-  return reg ~= nil and reg ~= (C_Container.GetContainerNumSlots(ns.reagentBag) or 0)
+  if reg ~= nil and reg ~= (C_Container.GetContainerNumSlots(ns.reagentBag) or 0) then return true end
+  local regId = ids[ns.reagentBag]
+  return regId ~= nil and regId ~= (bagItemID(ns.reagentBag) or false)
 end
 
 -- What the grouped picture is made of, as one string: the list's own shape in order (every entry's id, the
@@ -2321,7 +2347,13 @@ function Bags:Resume()
   -- window was shut, so the open answers for it here instead of leaving a stale ring until the next pass.
   if self.openNew then self.openNew = nil; self:RefreshNewItems() end
   if self.openQuests then self.openQuests = nil; self:RefreshQuests() end
-  if self.openCool then self.openCool = nil; self:RefreshCooldowns() end
+  if self.openCool then
+    self.openCool = nil
+    self:RefreshCooldowns()
+    -- The favorites row keeps its own cooldown pass and hides itself while the window is shut; the warm open
+    -- has no full pass to ask it again, so it is asked here beside the grid.
+    if ns.Fav and ns.Fav.Cooldowns then ns.Fav:Cooldowns() end
+  end
   if self.openLocks then
     for key in pairs(self.openLocks) do
       local b = self.byKey and self.byKey[key]
@@ -2329,26 +2361,27 @@ function Bags:Resume()
     end
     self.openLocks = nil
   end
-  local paint = self.openPaint
+  local paint, forced = self.openPaint, self.openForce
+  self.openForce = nil
   if paint then
     self.openPaint = nil
-    if type(paint) == "table" then
+    if type(paint) == "table" and not forced then
       -- Only the cells that hold a link whose verdict moved while the window was shut. RepaintLinks walks
       -- the pool, but a cell that does not hold one of these links is never handed to the paint: a verdict
       -- for a bank piece costs the bags no cells at all, not a whole-pool pass.
       if self.RepaintLinks then self:RepaintLinks(paint) end
     else
-      -- A wholesale repaint (an item-cache event) is not one link's business: every cell is painted, and
-      -- the guard inside the paint decides which ones really moved.
+      -- A wholesale repaint (an item-cache event, or a forced one such as the timewalking rescale) is not one
+      -- link's business: every cell is painted, and the guard inside decides whether it has to draw.
       for i = 1, (self.shown or 0) do
         local b = self.pool and self.pool[i]
         if b then
-          ns.UpdateItemButton(b); self:ApplyToButton(b)
+          ns.UpdateItemButton(b, forced); self:ApplyToButton(b)
         end
       end
     end
-    if ns.Recent and ns.Recent.Refresh then ns.Recent:Refresh() end
-    if ns.Fav and ns.Fav.Refresh then ns.Fav:Refresh() end
+    if ns.Recent and ns.Recent.Refresh then ns.Recent:Refresh(forced) end
+    if ns.Fav and ns.Fav.Refresh then ns.Fav:Refresh(forced) end
     if ns.Pocket then ns.Pocket:Refresh() end
   end
   local dirty = self.dirty
@@ -6155,6 +6188,15 @@ function Bags:RefreshNewItems()
   for i = 1, (self.shown or 0) do
     local btn = self.pool[i]
     if btn then ns.SyncNewItem(btn) end
+  end
+  -- The favorites row keeps cells of its own, and an unchanged cell there takes the same early return in the
+  -- paint, so the glow is asked again for the bound cells the row is showing.
+  local Fav = ns.Fav
+  if Fav and Fav.slots then
+    for i = 1, (Fav.max or 0) do
+      local b = Fav.slots[i]
+      if b and b.holder and b.holder:IsShown() then ns.SyncNewItem(b) end
+    end
   end
 end
 

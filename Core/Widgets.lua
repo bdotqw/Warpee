@@ -699,7 +699,19 @@ function ns.ScrollLayout(frame, content, x, y, w, viewH, contentH, step)
   if not (frame and content) then return viewH end
   viewH = math.max(1, viewH or 1)
   contentH = math.max(viewH, contentH or viewH)
+  -- A scroll child swapped in while the viewport is already on screen leaves the client's clip region on the
+  -- old child's rectangle: after a round trip the bank's grid was clipped to the warband's narrower window,
+  -- and the last section's 1px border fell outside it. The swap forgets the layout signature, and the
+  -- viewport is hidden across the swap and the geometry write and shown once the new rectangle is in place,
+  -- which is what makes the client rebuild the clip. A pass with the same content at the same rectangle is
+  -- left alone, so ordinary relayouts do not blink.
+  local prev = frame and frame.wpeScroll
+  local swapped = (not prev) or (prev.content ~= content)
   local host = ns.ScrollView(frame, content, step)
+  if host and swapped then
+    host:Hide()
+    host.wpeLayoutSig = nil
+  end
   -- Everything this window draws -- every cell, every caption -- is a child of the content frame, and a point
   -- or a size written to it makes the client resolve that whole subtree again. On a window that grows from its
   -- right edge the content's own left edge comes out of that resolve, a fraction of a pixel off at a ui scale
@@ -2209,7 +2221,7 @@ function ns.CreateGlyphButton(parent, glyph, size, dark)
   return b
 end
 
--- The cog that opens the settings: the same art in all three windows, the same 62% of the header box,
+-- The cog that opens the settings: the same art in all three windows, the same share of the header box,
 -- the same pointer ink. The bags and the bank chain it to the close button; the pocket places it in its
 -- own layout, so the anchor is optional.
 -- Why a texture and not a |T...|t escape inside the label: a texture inside a string has no shadow to be
@@ -2229,7 +2241,7 @@ function ns.GearButton(parent, close, box)
   icon:SetTexture([[Interface\AddOns\Warpee\Media\Icons\gear.tga]])
   icon:SetPoint("CENTER")
   gear.icon = icon
-  gear.iconPct = 76
+  gear.iconPct = 70
   gear.wpeIconPaint = function(s)
     if not s.icon then return end
     local hot = s.wpeHot and not s.offDuty

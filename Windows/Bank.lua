@@ -315,7 +315,9 @@ end
 -- A partial stack of the same piece in the bank, before any empty slot is aimed at: the game's own deposit
 -- tops a stack up rather than opening a second one, and a click that did not would fill a tab with half
 -- stacks the player then merges by hand. Only the tabs the click may aim at are read, and a stack a move in
--- flight already claimed is passed over the way an empty slot is.
+-- flight already claimed is passed over the way an empty slot is. The stack count before the merge comes
+-- back too: the claim keeps it to tell a merge that landed from one still in flight, since this slot held a
+-- piece before the move as well.
 local function bankStack(bags, id, alloc)
   local limit = id and C_Item and C_Item.GetItemMaxStackSizeByID and C_Item.GetItemMaxStackSizeByID(id)
   if not (limit and limit > 1) then return nil end
@@ -327,7 +329,7 @@ local function bankStack(bags, id, alloc)
       if not (alloc and alloc[key]) then
         local si = C_Container.GetContainerItemInfo(tab, s)
         if si and si.itemID == id and (si.stackCount or 1) < limit and not si.isLocked then
-          return tab, s, key
+          return tab, s, key, si.stackCount or 1
         end
       end
     end
@@ -363,10 +365,13 @@ local function bankDepositMove(bag, slot, alloc, order)
   end
   -- A click tops a stack up before it opens a slot; a transfer keeps the walk it always had, so a section
   -- moved into the bank still fills the bank's own order and nothing else.
-  local tab, s, key
+  local tab, s, key, base, srcID
   if order then
     local src = C_Container.GetContainerItemInfo(bag, slot)
-    if src and src.itemID then tab, s, key = bankStack(order, src.itemID, alloc) end
+    if src and src.itemID then
+      srcID = src.itemID
+      tab, s, key, base = bankStack(order, srcID, alloc)
+    end
   end
   -- The two pickups below are the game's own calls.
   if not tab then tab, s, key = bankTarget(st, bags, alloc) end
@@ -375,8 +380,13 @@ local function bankDepositMove(bag, slot, alloc, order)
     C_Container.PickupContainerItem(tab, s)
     if CursorHasItem() then ClearCursor() end
     -- The claim carries the moment it was made, so a caller that keeps its claims between clicks can drop an
-    -- old one whose move never landed. bankTarget only asks whether a claim is there at all.
-    if alloc then alloc[key] = GetTime() end
+    -- old one whose move never landed, and for a merge the stack count it aimed at, so a claim on a slot that
+    -- already held a piece is not taken for a landed move the moment it is looked at: a merge has landed when
+    -- the stack has grown, not when the slot holds something. bankTarget only asks whether a claim is there.
+    if alloc then
+      if base then alloc[key] = { at = GetTime(), base = base, id = srcID }
+      else alloc[key] = { at = GetTime() } end
+    end
     -- The target slot the piece is bound for, so the account-bank pacing waits for it to fill
     -- (the round-trip) instead of reading the source bag, which empties the instant it is lifted.
     return { tab, s }
@@ -411,38 +421,66 @@ ns.BankDepositMove = bankDepositMove
 -- The slots the clicks have aimed at are kept between them, because the client answers a move at once and
 -- the server confirms it a round trip later: four clicks in a row would otherwise all take the first free
 -- slot, and clicks two to four would lift their piece and find the place taken -- the piece comes back to
--- the bag a second later, which reads as the click being undone. A claim dies as soon as its slot holds
--- something, and an old one dies too, so a move that never landed does not keep a slot out of use.
+-- the bag a second later, which reads as the click being undone. A claim dies as soon as its move is seen
+-- in the slot, and an old one dies too, so a move that never landed does not keep a slot out of use.
 --
--- How long a click's claim keeps its slot out of use. A click and the clicks that follow it inside a server
--- round trip are one gesture, and that is all the window is for. Ten seconds outlived the gesture by far: a
--- piece taken back out of the bank left its slot claimed, the next deposit skipped it and opened the slot
--- after it, and deposit, withdraw, deposit walked down the tab a slot at a time.
-local CLICK_BURST = 1
+-- How long a claim keeps its slot out of use when the move it went with never lands. The bank's own
+-- container updates release a claim as soon as the slot shows the move (see ns.ReleaseBankClaims), so this
+-- is only the backstop for a move the server dropped. It has to outlast a slow account-bank round trip,
+-- the same round trip the transfer path waits out before sending its next batch: the shorter window let a
+-- claim expire while its move was still in flight, the next click took the still-empty-looking slot again,
+-- the placement was refused and ClearCursor handed the piece back to the bag. A slot a piece landed in and
+-- was then taken out of is not held by this clock, since the landing released the claim first.
+local CLICK_CLAIM_TTL = 6
 
--- Whether the claims in `alloc` still belong to a gesture in flight: one made less than a burst ago is a move
--- the server has not answered yet, and the click that follows it is still the same gesture. Anything older
--- says nothing about the bank as it stands.
-local function clickBurst(alloc)
+-- When a claim was made, from either its record or a bare timestamp.
+local function claimAt(claim)
+  if type(claim) == "table" then return tonumber(claim.at) end
+  return tonumber(claim)
+end
+
+-- Whether a claim in `alloc` is still within its life: a move the server has not answered yet, so the click
+-- that follows it is still the same gesture and the free-slot walk it used can be carried on.
+local function claimsInFlight(alloc)
   local now = GetTime()
-  for key, at in pairs(alloc or {}) do
-    if type(key) == "number" and (now - (tonumber(at) or now)) < CLICK_BURST then return true end
+  for key, claim in pairs(alloc or {}) do
+    if type(key) == "number" and (now - (claimAt(claim) or now)) < CLICK_CLAIM_TTL then return true end
   end
   return false
 end
 
--- Drop the claims whose slot now holds something (the move landed) and the ones whose gesture is over. Runs
--- on every click, so the table never needs a sweep of its own.
+-- Drop the claims whose move is seen done and the ones too old to mean anything. A move into an empty slot
+-- is done once the slot holds something; a merge into a partial stack is done once that stack has grown (or
+-- no longer holds the same piece), because that slot held something before the move and the occupied read
+-- alone would drop the claim while the merge is still in flight. Runs on every click and on the bank's own
+-- container updates, so the table never needs a sweep of its own.
 local function releaseClickClaims(alloc)
+  if not alloc then return end
   local now = GetTime()
-  for key, at in pairs(alloc) do
+  for key, claim in pairs(alloc) do
     if type(key) == "number" then
-      local info = C_Container.GetContainerItemInfo(math.floor(key / 1000), key % 1000)
-      if (info and (info.hyperlink or info.itemID)) or (now - (tonumber(at) or now)) > CLICK_BURST then
-        alloc[key] = nil
+      local at = claimAt(claim)
+      local drop = at and (now - at) > CLICK_CLAIM_TTL
+      if not drop then
+        local info = C_Container.GetContainerItemInfo(math.floor(key / 1000), key % 1000)
+        if type(claim) == "table" and claim.base then
+          drop = not (info and info.itemID == claim.id) or (info.stackCount or 1) > claim.base
+        else
+          drop = info ~= nil and (info.hyperlink or info.itemID) ~= nil
+        end
       end
+      if drop then alloc[key] = nil end
     end
   end
+end
+
+-- Called from the bank's own container updates (View:QueueRefresh) and from every click. Observing the
+-- landing as soon as the bank shows it is what lets a claim outlast a slow round trip safely: the slot is
+-- seen filled, its claim goes, and a slot the player then empties is free for the next click even though the
+-- claim's own life has not run out.
+function ns.ReleaseBankClaims()
+  local B = ns.Bank
+  if B and B.clickAlloc then releaseClickClaims(B.clickAlloc) end
 end
 
 function ns.BankRightClickDeposit(b)
@@ -461,10 +499,10 @@ function ns.BankRightClickDeposit(b)
   releaseClickClaims(alloc)
   -- A new gesture walks the bank afresh. The free-slot list is a picture of where the empties stood when it
   -- was taken, and its cursor only moves forward: a piece withdrawn since sits behind it, so the walk never
-  -- reaches the slot the piece just left and every deposit opens the one after it. The claims cannot carry
-  -- that either, since a slot a piece landed in and was then taken out of reads exactly like one still in
-  -- flight; what separates the two is the gesture, which is the same clock the claims are kept on.
-  if alloc.bank and not clickBurst(alloc) then alloc.bank = nil end
+  -- reaches the slot the piece just left and every deposit opens the one after it. Once the last move of a
+  -- gesture has landed its claim is gone (released when the bank shows the slot filled), so a click with no
+  -- claim left in flight starts a fresh walk and finds a slot that has since been emptied.
+  if alloc.bank and not claimsInFlight(alloc) then alloc.bank = nil end
   -- The tabs this click may aim at, from the view: the tab on screen first, then the ones whose rules name
   -- the piece, then the rest of that bank. A view that cannot answer (a client without the tab data) hands
   -- nothing over, and the move falls back to the bank's own order, which is still that bank's tabs.
@@ -2592,12 +2630,14 @@ function View:PlanCats(st, size, cols, gap, light)
       local sy = shelfY
       -- The caption's room, read off the shelf it actually landed on: a section with another beside
       -- it may reach half the gutter between them, and the one that closes a shelf may use whatever
-      -- that shelf left free. Mirrors the bags, in the name's own case.
+      -- that shelf left free. Whether a neighbour is beside it is read off its packed width (catW),
+      -- as in the bags, not its cell count: a section squeezed onto fewer columns to share the shelf
+      -- would be taken for one that wrapped, and the caption it should cut would get the whole grid.
       local beside = false
       if bi < band.to then
-        local nx = buckets[bi + 1]
-        if nx then
-          local nw = math.min(nx.empty and 1 or #nx.slots, cols)
+        local nw = catW[bi + 1]
+        if nw then
+          if nw > cols then nw = cols end
           beside = (sx + sw + GUTX + gridWidth(size, nw, gap)) <= gridW + 0.5
         end
       end
@@ -4210,6 +4250,10 @@ function View:TouchDirty()
 end
 
 function View:QueueRefresh(bagID)
+  -- The bank's containers just changed, so a deposit whose slot now holds its piece has landed: release the
+  -- claim here instead of waiting for the next click to notice, so a slot filled and later emptied between
+  -- two clicks is already free again.
+  if ns.ReleaseBankClaims then ns.ReleaseBankClaims() end
   if not (self.frame and self.frame:IsShown() and self.cur) then return end
   if bagID then
     local owner = OWNER[bagID]

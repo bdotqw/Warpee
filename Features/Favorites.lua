@@ -402,9 +402,11 @@ end
 -- Grey the row cell mirroring a bag slot that just locked or unlocked, so a pinned item picked up or
 -- mid-move desaturates like the grid cell it tracks. The cell binds a real (favBag, favSlot); match those.
 function Fav:RefreshLock(bag, slot)
+  -- The cells keep their binding while the window is shut, so a lock that moved then is answered here rather
+  -- than left until a repaint that a warm open does not make. Asking about one bound cell is cheap either way.
   for i = 1, MAX_SLOTS do
     local b = self.slots[i]
-    if b and b.favBag == bag and b.favSlot == slot and b.holder and b.holder:IsVisible() then
+    if b and b.favBag == bag and b.favSlot == slot and b.holder then
       ns.UpdateItemLock(b)
       return
     end
@@ -670,11 +672,11 @@ function Fav:OpenPicks()
   P:TogglePicks("fav", a.bags.frame, a.x, 0)
 end
 
-function Fav:Refresh()
+function Fav:Refresh(force)
   local a = self.args
   if a and a.bags and a.bags.frame and a.bags.frame:IsShown() then
     local bags = a.bags
-    local h = self:Apply(bags, a.x, a.top, a.size, a.gap)
+    local h = self:Apply(bags, a.x, a.top, a.size, a.gap, force)
     -- The row's own height moved: an empty band over the categories gives up the cells it kept for a
     -- drag, and takes them back when one arrives. Only the gap between the header and the grid changed,
     -- so the window is settled from the row's own arithmetic (see Bags:SyncRows) instead of a full pass.
@@ -736,7 +738,7 @@ local function rowHeights(d, size)
   return head, head + size + 6, head + d.labelGap
 end
 
-function Fav:Apply(bags, x, top, size, gap)
+function Fav:Apply(bags, x, top, size, gap, force)
   if not (bags and bags.frame) then return 0 end
   local frame = bags.frame
   local d = ns.Density(size)
@@ -867,7 +869,7 @@ function Fav:Apply(bags, x, top, size, gap)
       if repaint then
         b.link = nil
       end
-      ns.UpdateItemButton(b)
+      ns.UpdateItemButton(b, force)
       if bags.ApplyToButton then bags:ApplyToButton(b) end
       if g then g:Hide() end
     else
