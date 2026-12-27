@@ -1,10 +1,6 @@
-## 15.2
+## 15.3
 
-- Fixed, items bought with currency that the merchant will take back are no longer dimmed as if they cannot be sold
-- Fixed, the Recent row in the pocket now updates its count when an item is used
-- Fixed, the bank's category view now looks the same as the bags
+- Fixed, some visuals in the bags and pocket could stay stale since the earlier patch that made the bags and pocket open faster
 
 
-- Исправлено: предметы, купленные за валюту, которые торговец примет обратно, больше не затемнены, будто их нельзя продать
-- Исправлено: количество в строке «Недавнее» в кармане теперь обновляется при использовании предмета
-- Исправлено: категорийный вид банка теперь такой же, как в сумках
+- Исправлено: некоторые элементы в сумках и кармане могли не обновляться после прошлого патча, который ускорил открытие сумок и кармана
