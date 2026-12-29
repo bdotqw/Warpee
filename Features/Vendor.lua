@@ -325,11 +325,20 @@ if type(HandleModifiedItemClick) == "function" then
   end)
 end
 
+-- The use spell is a property of the item, so its answer is kept per link: a rules change or a mark
+-- re-asks the scan about gear and must not pay the client for the same answer again.
+local useCache = {}
 local function hasUse(link)
+  local hit = useCache[link]
+  if hit ~= nil then return hit end
   -- The bare GetItemSpell went with 12.1.5; C_Item is the only reader left.
   local get = C_Item.GetItemSpell
   if not get then return false end
-  return get(link) ~= nil
+  local use = get(link) ~= nil
+  -- A piece the client has not described yet answers nil; that answer is not kept, so a later scan
+  -- once its data has landed asks again.
+  if use or (C_Item.GetItemInfo and C_Item.GetItemInfo(link) ~= nil) then useCache[link] = use end
+  return use
 end
 
 local function hasGems(link)
@@ -389,6 +398,35 @@ function Vendor:Ilvl()
   return tonumber(WarpeeDB and WarpeeDB.vendorIlvl) or 0
 end
 
+-- Whether a bound piece is account-bound, read from the client's own bind type: a piece already bound in
+-- the bags can no longer be warbound-until-equipped, so the only account bind it can still carry is a plain
+-- one. nil when the client has not described the item yet, and then the tooltip has to answer instead.
+local function boundAccount(link)
+  local get = C_Item and C_Item.GetItemInfo
+  local bt = get and select(14, get(link))
+  if bt == nil then return nil end
+  local E = Enum and Enum.ItemBind
+  if not E then return nil end
+  if (E.ToWoWAccount and bt == E.ToWoWAccount) or (E.ToBnetAccount and bt == E.ToBnetAccount)
+     or (E.ToWoWAccountUntilEquipped and bt == E.ToWoWAccountUntilEquipped)
+     or (E.ToBnetAccountUntilEquipped and bt == E.ToBnetAccountUntilEquipped) then
+    return true
+  end
+  return false
+end
+
+-- The warbound answer for one container record: a bound piece never needs the tooltip when the client has
+-- a bind type for it, which is the expensive call a first scan used to pay per piece of bound gear.
+local function warboundOf(info, link)
+  if info and info.isBound then
+    local bound = boundAccount(link)
+    if bound ~= nil then
+      return bound
+    end
+  end
+  return ns.IsLinkWarbound(link) and true or false
+end
+
 -- Whether the player's own keep settings are what spares this piece, asked as the settings mean it: all
 -- three are about gear, so junk (which the grey rule takes before they are ever read) and anything above
 -- rare are none of their business. A cell with no container record cannot answer the bound half, so
@@ -402,7 +440,10 @@ local function keptBy(info, link)
   local keepBoE = not (WarpeeDB and WarpeeDB.vendorKeepBoE == false)
   local keepWb = not (WarpeeDB and WarpeeDB.vendorKeepWarbound == false)
   local keepGems = not (WarpeeDB and WarpeeDB.vendorKeepGems == false)
-  local wb = ((keepBoE and not info.isBound) or keepWb) and ns.IsLinkWarbound(link) or false
+  -- With both keep settings on, unbound gear is spared whichever way the warbound answer falls, so the
+  -- client tooltip that answers it is never asked for.
+  if keepBoE and not info.isBound and keepWb then return true end
+  local wb = ((keepBoE and not info.isBound) or keepWb) and warboundOf(info, link) or false
   if keepBoE and not info.isBound and not wb then return true end
   if keepWb and wb then return true end
   if keepGems and hasGems(link) then return true end
@@ -454,11 +495,22 @@ function Vendor:Markable(bag, slot, id, link, info)
   return not keptBy(info, link)
 end
 
-function Vendor:Scan(junkOnly)
-  local out, total, kept, locked = {}, 0, 0, 0
-  local cap = self:Ilvl()
+-- Per-slot verdicts from the last sweep, one table for the full rules and one for the junk-only pass.
+-- A bag event can move one piece while the rest of the bags stand as they were, and the answer for an
+-- unchanged slot cannot come out differently: the per-item reads -- class, refund record, quest flag,
+-- keep settings, sale mark, unit price -- are asked again only for a slot whose record differs from the
+-- one the verdict was made on. A change to the rules themselves (settings, marks) clears both tables
+-- through ForgetScan, which the forced coin ask calls.
+local scanCache, junkCache = {}, {}
+
+function Vendor:ForgetScan()
+  scanCache, junkCache = {}, {}
+end
+
+-- The rules one sweep runs under, read once; junkOnly is the clean-up button's narrower pass.
+local function scanRules(junkOnly)
+  local cap = Vendor:Ilvl()
   local low = tonumber(WarpeeDB and WarpeeDB.vendorIlvlMin) or 0
-  if not ns.playerBags then return out, 0, 0, 0 end
   local keepBoE = not (WarpeeDB.vendorKeepBoE == false)
   local keepWb = not (WarpeeDB.vendorKeepWarbound == false)
   local keepGems = not (WarpeeDB.vendorKeepGems == false)
@@ -469,57 +521,124 @@ function Vendor:Scan(junkOnly)
   if junkOnly then
     relics, consum, tokens, cap = false, false, false, 0
   end
+  return { cap = cap, low = low, keepBoE = keepBoE, keepWb = keepWb, keepGems = keepGems,
+           grey = grey, relics = relics, consum = consum, tokens = tokens }
+end
+
+-- What the rules say about one slot, from the record the container hands back for it. The table carries
+-- both the verdict and the fields it was made on, so the next sweep can skip the reads when the slot
+-- still holds the same thing.
+local function judgeSlot(bag, slot, info, link, rules)
+  local q = info.quality or 9
+  local _, _, _, equipLoc, _, classID, subID = C_Item.GetItemInfoInstant(link)
+  local take, lvl, veto, kept = false, nil, nil, false
+  if rules.grey and q == 0 then
+    take = true
+  elseif rules.consum and q <= 4 and oldConsumable(link, classID, subID) then
+    take = true
+  elseif rules.relics and q <= 4 and classID == RELIC_CLASS and subID == RELIC_SUB then
+    take = true
+  elseif rules.tokens and q <= 4 and tierToken(link, info.itemID) then
+    take = true
+  elseif q <= 4 and rules.cap > 0
+     and (classID == Enum.ItemClass.Armor or classID == Enum.ItemClass.Weapon)
+     and not SKIP_LOC[equipLoc or ""]
+     and not cosmeticArmor(classID, subID)
+     and not fishingPole(classID, subID) then
+    lvl = slotIlvl(bag, slot, link)
+    take = (lvl and lvl > 1 and lvl >= rules.low and lvl < rules.cap) and true or false
+    if take then
+      if rules.keepBoE and not info.isBound and rules.keepWb then
+        take = false; kept = true
+      else
+        local wb = ((rules.keepBoE and not info.isBound) or rules.keepWb)
+                   and warboundOf(info, link) or false
+        if rules.keepBoE and not info.isBound and not wb then take = false; kept = true end
+        if take and rules.keepWb and wb then take = false; kept = true end
+        if take and rules.keepGems and hasGems(link) then take = false; kept = true end
+      end
+    end
+    -- Asked only for a piece the window would otherwise take: the keep settings above spare most gear
+    -- before the client's use spell is ever needed.
+    if take and equipLoc ~= "INVTYPE_TRINKET" then
+      if hasUse(link) then take = false end
+    end
+  end
+  if take then
+    if Vendor:Refundable(bag, slot) then take = false; veto = true end
+    if take and questItem(bag, slot) then take = false; veto = true end
+  end
+  if classID == Enum.ItemClass.Battlepet then take = false; veto = true end
+  -- The carousel: a lock means never, whatever the rules above said, and a mark means yes,
+  -- whatever they said -- but the vetoes still hold, so a mark never sells a quest piece, a
+  -- refundable purchase or a stone. A marked piece carries its own store key out with it, so the
+  -- pump can hand that key back once the sale has really gone through.
+  local entry, mkey = Vendor:SellEntry(info.itemID, link)
+  local state = entry and (entry.l and "lock" or "mark") or nil
+  local locked = false
+  if state == "lock" then take = false; locked = true; veto = true end
+  if state == "mark" and not veto then take = true end
+  local rec = {
+    link = link, id = info.itemID, q = info.quality, locked = info.isLocked, noValue = info.hasNoValue,
+    bound = info.isBound and true or false, stack = info.stackCount or 1,
+    take = take, lock = locked, kept = kept, lvl = lvl, mkey = mkey,
+  }
+  if take then
+    rec.unit = sellPrice(link)
+    rec.name = info.itemName or link:match("%[(.-)%]")
+  end
+  return rec
+end
+
+local function sameSlot(rec, info, link)
+  return rec.link == link and rec.id == info.itemID and rec.q == info.quality
+     and rec.locked == info.isLocked and rec.noValue == info.hasNoValue
+     and rec.bound == (info.isBound and true or false)
+     and rec.stack == (info.stackCount or 1)
+end
+
+-- One walk over the bags. stopAtOne ends it on a taken piece, for the coin's single-bit question.
+local function walkBags(rules, cache, stopAtOne, out)
+  local total, kept, locked = 0, 0, 0
+  if not ns.playerBags then return out or {}, total, kept, locked, false end
+  local infoOf = ns.ContainerInfo or C_Container.GetContainerItemInfo
   for _, bag in ipairs(ns.playerBags) do
     for slot = 1, (C_Container.GetContainerNumSlots(bag) or 0) do
-      local info = C_Container.GetContainerItemInfo(bag, slot)
+      local info = infoOf(bag, slot)
       local link = info and info.hyperlink
       if link and not info.isLocked and not info.hasNoValue then
-        local q = info.quality or 9
-        local _, _, _, equipLoc, _, classID, subID = C_Item.GetItemInfoInstant(link)
-        local take, lvl, veto = false, nil, nil
-        if grey and q == 0 then
-          take = true
-        elseif consum and q <= 4 and oldConsumable(link, classID, subID) then
-          take = true
-        elseif relics and q <= 4 and classID == RELIC_CLASS and subID == RELIC_SUB then
-          take = true
-        elseif tokens and q <= 4 and tierToken(link, info.itemID) then
-          take = true
-        elseif q <= 4 and cap > 0
-           and (classID == Enum.ItemClass.Armor or classID == Enum.ItemClass.Weapon)
-           and not SKIP_LOC[equipLoc or ""]
-           and not cosmeticArmor(classID, subID)
-           and not fishingPole(classID, subID)
-           and not (hasUse(link) and equipLoc ~= "INVTYPE_TRINKET") then
-          lvl = slotIlvl(bag, slot, link)
-          take = (lvl and lvl > 1 and lvl >= low and lvl < cap) and true or false
-          local wb = ((keepBoE and not info.isBound) or keepWb)
-                     and ns.IsLinkWarbound(link) or false
-          if take and keepBoE and not info.isBound and not wb then take = false; kept = kept + 1 end
-          if take and keepWb and wb then take = false; kept = kept + 1 end
-          if take and keepGems and hasGems(link) then take = false; kept = kept + 1 end
+        local key = bag * 1000 + slot
+        local rec = cache[key]
+        if not (rec and sameSlot(rec, info, link)) then
+          rec = judgeSlot(bag, slot, info, link, rules)
+          cache[key] = rec
         end
-        if take and self:Refundable(bag, slot) then take = false; veto = true end
-        if take and questItem(bag, slot) then take = false; veto = true end
-        if classID == Enum.ItemClass.Battlepet then take = false; veto = true end
-        -- The carousel: a lock means never, whatever the rules above said, and a mark means yes,
-        -- whatever they said -- but the vetoes still hold, so a mark never sells a quest piece, a
-        -- refundable purchase or a stone. A marked piece carries its own store key out with it, so the
-        -- pump can hand that key back once the sale has really gone through.
-        local entry, mkey = self:SellEntry(info.itemID, link)
-        local state = entry and (entry.l and "lock" or "mark") or nil
-        if state == "lock" then take = false; locked = locked + 1; veto = true end
-        if state == "mark" and not veto then take = true end
-        if take then
-          local value = sellPrice(link) * (info.stackCount or 1)
-          out[#out + 1] = { bag = bag, slot = slot, id = info.itemID, ilvl = lvl, mark = mkey,
-                            value = value, name = info.itemName or link:match("%[(.-)%]") }
+        if rec.kept then kept = kept + 1 end
+        if rec.lock then locked = locked + 1 end
+        if rec.take then
+          if stopAtOne then return out, 0, kept, locked, true end
+          local value = rec.unit * rec.stack
+          out[#out + 1] = { bag = bag, slot = slot, id = rec.id, ilvl = rec.lvl, mark = rec.mkey,
+                            value = value, name = rec.name }
           total = total + value
         end
       end
     end
   end
-  return out, total, kept, locked
+  return out or {}, total, kept, locked, false
+end
+
+function Vendor:Scan(junkOnly)
+  local cache = junkOnly and junkCache or scanCache
+  return walkBags(scanRules(junkOnly), cache, false, {})
+end
+
+-- Whether the bags hold even one piece the sell rules would take. Stops at the first one: the header
+-- coin only asks this bit, and a piece already confirmed lights it whatever the rest of the bags hold.
+function Vendor:HasSellable(junkOnly)
+  local cache = junkOnly and junkCache or scanCache
+  local _, _, _, _, hit = walkBags(scanRules(junkOnly), cache, true, nil)
+  return hit
 end
 
 function Vendor:TipLines()

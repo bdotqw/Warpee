@@ -755,12 +755,34 @@ local function settleFold(tries)
   ns.RelayoutForSplit()
 end
 
+local function relayoutForSplitNow(settle)
+  if Bags.frame and Bags.frame:IsShown() and Bags.CatMode and Bags:CatMode() then Bags:Layout() end
+  if ns.Bank and ns.Bank.Refresh then ns.Bank:Refresh() end
+  if settle then settleFold(0) end
+end
+
 function ns.RelayoutForSplit(settle)
   if ns.Categories and ns.Categories.MoveQuiet and ns.Categories:MoveQuiet() then return end
+  C_Timer.After(0, function() relayoutForSplitNow(settle) end)
+end
+
+-- The interaction edge asks for a relayout only when the edge can move what the grouped views draw: a
+-- take-items window lifting the fold, or an open banker holding its cells beside one. The manager updates
+-- its state after the event, so the question waits for the deferred beat instead of reading the handler's
+-- stale answer. A visit that holds nothing (a profession, the auction house, an upgrade) leaves the picture
+-- as it was, and a full pass for it re-bucketed and repainted every cell for nothing.
+function ns.RelayoutForSplitEdge(settle)
+  if ns.Categories and ns.Categories.MoveQuiet and ns.Categories:MoveQuiet() then return end
   C_Timer.After(0, function()
-    if Bags.frame and Bags.frame:IsShown() and Bags.CatMode and Bags:CatMode() then Bags:Layout() end
-    if ns.Bank and ns.Bank.Refresh then ns.Bank:Refresh() end
-    if settle then settleFold(0) end
+    local Cats = ns.Categories
+    local split = (ns.SplitWindowOpen and ns.SplitWindowOpen()) and true or false
+    local want = (WarpeeDB and WarpeeDB.catCombine and split) and true or false
+    local drawn = (Cats and Cats.foldLifted) and true or false
+    local B = ns.Bank
+    local bankHold = (B and B.bankerOpen and B.frame and B.frame:IsShown()) and true or false
+    -- A lifted picture being settled after a close is watched until the client lets go of the window.
+    if want == drawn and not bankHold and not (settle and drawn) then return end
+    relayoutForSplitNow(settle)
   end)
 end
 
@@ -1067,12 +1089,15 @@ local function onBagChanged(_, a1)
     -- The sell coin is answered from the bags, and this is every change of them: one number is what lets the
     -- header coin keep its answer across the three passes an open makes (see Bags:RefreshSellCoin).
     Bags.bagGen = (Bags.bagGen or 0) + 1
+    if ns.ContainerInfoForget then ns.ContainerInfoForget(a1) end
     -- The counts in the tooltip read our own bags live but are cached per character, and
     -- with the window shut nothing captures, so the own row kept the number it was filled
     -- with. A buy, a loot or a deposit moves the item and not one of our windows.
     ns.Vault:Stale()
   end
-  if ns.Bank and ns.IsBankContainer and ns.IsBankContainer(a1) then ns.Bank:QueueRefresh(a1) end
+  if ns.Bank and ns.IsBankContainer and ns.IsBankContainer(a1) then
+    ns.Bank:QueueRefresh(a1)
+  end
 end
 
 local function onBagsSettled()
@@ -1097,6 +1122,11 @@ local function onSlotLocked(_, a1, a2)
   -- equipment slot (a1 is the equip slot), which no container cell draws, so those are skipped. The change
   -- is fanned to every surface that draws live cells, not just the bag grid: the bank, and the pinned rows
   -- (Recent, Favorites, Pocket) all mirror bag or bank slots and have to grey the same slot the same way.
+  if a2 and ns.ContainerInfoForgetSlot
+     and ((ns.IsPlayerBag and ns.IsPlayerBag(a1))
+          or (ns.IsBankContainer and ns.IsBankContainer(a1))) then
+    ns.ContainerInfoForgetSlot(a1, a2)
+  end
   if a2 and not Bags.sorting and not Bags.snap and Bags.frame and Bags.frame:IsShown()
      and Bags.byKey then
     local b = Bags.byKey[a1 * 1000 + a2]
@@ -1134,8 +1164,19 @@ local function onQuests(event, a1)
   end
 end
 
-local function onRequirements()
-  -- All four move the same verdicts: a level opens gear, a reputation or an arena rating
+local function onRequirements(event)
+  -- A skill-up moves only the verdicts that weigh a profession: a plan or a piece of profession gear.
+  -- Dropping the whole cache and relaying out every window for it re-read the entire bags mid-craft.
+  if event == "SKILL_LINES_CHANGED" then
+    local links = ns.DropSkillVerdicts and ns.DropSkillVerdicts()
+    if not links then return end
+    -- Ask through the frame-sliced queue instead of repainting inside this frame: the dropped links read
+    -- as a burst would otherwise run out of time mid-way and flicker the red rings of the rest.
+    if ns.QueueVerdictLinks then ns.QueueVerdictLinks(links)
+    elseif ns.PaintVerdicts then ns.PaintVerdicts(links) else repaintSoon() end
+    return
+  end
+  -- The rest move the same verdicts: a level opens gear, a reputation or an arena rating
   -- closes it, and a spec change swaps which of it an item is built for. The red edge
   -- would otherwise keep saying no after the requirement has been met.
   ns.ClearUnusableCache()
@@ -1152,6 +1193,9 @@ local function onWorldEntered()
   -- so a stamp there wrote that zero over the number the store had, and the gold list lost the
   -- character. A couple of beats after the world is up the read is the player's real purse.
   ns.Vault:QueueGold(2)
+  -- Gear levels kept by the category pass are per link and stand across passes: a world where gear is
+  -- rescaled (the Timewalking raid below) starts them over.
+  if ns.Categories and ns.Categories.ClearIlvlCache then ns.Categories.ClearIlvlCache() end
   -- Timewalking raids scale the character's gear down to the raid's level, and the item level a cell
   -- reads changes at the instance boundary with no BAG_UPDATE behind it. GetCurrentItemLevel is read
   -- live per paint, so a window left open across the zone-in kept the outside ilvl on its cells.
@@ -1181,11 +1225,15 @@ local function onCastBegan()
 end
 
 local function onCastEnded(_, a1)
+  if a1 ~= "player" then return end
+  -- A tradeskill craft's bag changes arrive in beats after the cast; the grouped view reads this
+  -- to wait for the last beat before it reflows.
+  Bags.castDoneAt = GetTime()
   -- A lockbox opened by right-click, or a mill/prospect/disenchant, targets an item and the bag
   -- change lands a beat later than the cast. If our own click just put an item-targeting spell on
   -- the cursor, refresh once the cast reports done so #locked and counts do not sit stale until the
   -- delayed BAG_UPDATE. Only after a recent targeting cast, so ordinary casts cost nothing here.
-  if a1 == "player" and (GetTime() - lastItemSpell) < 2 then
+  if (GetTime() - lastItemSpell) < 2 then
     lastItemSpell = 0
     repaintLater()
   end
@@ -1329,7 +1377,7 @@ local function onInteractionOpened(_, a1)
   -- A stack-splitting window just opened: if the grouped view is up with Combine stacks on, relayout so
   -- the fold lifts and every physical stack is its own cell (Categories reads the window live). Harmless
   -- otherwise — a grid or an ungrouped window relayouts to the same picture.
-  ns.RelayoutForSplit()
+  ns.RelayoutForSplitEdge(false)
 end
 
 local function onInteractionClosed(_, a1)
@@ -1361,11 +1409,37 @@ local function onInteractionClosed(_, a1)
   local k = interactKey(a1)
   if k then autoCloseBags(k) end
   -- The window closed: fold the stacks back if Combine stacks is on.
-  ns.RelayoutForSplit(true)
+  ns.RelayoutForSplitEdge(true)
 end
 
 local function onBankSlots()
-  if ns.Bank then ns.Bank:QueueRefresh() end
+  local b = ns.Bank
+  if not b then return end
+  -- The event names a bank slot, not the tab it sits in (Warcraft Wiki, PLAYERBANKSLOTS_CHANGED), and it
+  -- arrives beside the tab's own BAG_UPDATE. Asking for a whole-bank refresh on top of that tab's event made
+  -- the same change scan every tab again and lay the window out twice, so give the tab's event the moment to
+  -- ask for its own pass; a slot that changes with no tab event after all still gets this refresh.
+  local gen = b.refreshGen or 0
+  -- A tab's own BAG_UPDATE already queued a refresh (its timer pending, or its pass already run), so
+  -- this event has nothing left to ask for. Both counters are read here and compared when the timer
+  -- fires: a tab refresh queued after this event takes over, and a pass that ran after it proves the
+  -- slot change was drawn. Without them the timer fired beside the tab's own pass and asked for a
+  -- whole-bank layout and capture on top of it.
+  local tabSeq, passGen = b.tabSeq or 0, b.passGen or 0
+  C_Timer.After(0.12, function()
+    if not ns.Bank or b.refreshGen ~= gen then return end
+    if (b.tabSeq or 0) ~= tabSeq or (b.passGen or 0) ~= passGen then return end
+    -- No tab named the change: mark the tabs of the bank on screen instead of asking for a whole-bank
+    -- layout, so a bank that already holds what was drawn takes the same-content path and only its
+    -- lock flags are refreshed.
+    local st = b.cur
+    local tabs = st and b.CatBags and b:CatBags(st.mode)
+    if tabs and #tabs > 0 then
+      for _, tab in ipairs(tabs) do b:QueueRefresh(tab) end
+    else
+      b:QueueRefresh()
+    end
+  end)
 end
 
 on.UI_SCALE_CHANGED = onScale

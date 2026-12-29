@@ -20,6 +20,25 @@ local function requirementPrefixes()
   return reqPrefixes
 end
 
+-- The instant read answers the item's static type fields (id, type and subtype names, slot, icon, class
+-- and subclass). A paint pass asks for the same link several times across its readers, so the seven
+-- returns are kept per link, bounded. Only an answer that names an item and its class is kept: a link
+-- the client has not described yet must ask again on the next pass. Cleared with the verdict caches.
+local INSTANT_MAX = 1024
+local itemInstants, itemInstantN = {}, 0
+function ns.ItemInstant(link)
+  if not link then return C_Item.GetItemInfoInstant(link) end
+  local hit = itemInstants[link]
+  if hit then return hit[1], hit[2], hit[3], hit[4], hit[5], hit[6], hit[7] end
+  local a, b, c, d, e, f, g = C_Item.GetItemInfoInstant(link)
+  if a and f then
+    if itemInstantN >= INSTANT_MAX then wipe(itemInstants); itemInstantN = 0 end
+    itemInstants[link] = { a, b, c, d, e, f, g }
+    itemInstantN = itemInstantN + 1
+  end
+  return a, b, c, d, e, f, g
+end
+
 local function lineRed(col)
   return col and col.r and col.r > 0.9 and col.g < 0.2 and col.b < 0.2
 end
@@ -30,17 +49,27 @@ local function typeMatch(a, b)
   return a:find(b, 1, true) ~= nil or b:find(a, 1, true) ~= nil
 end
 
--- One tooltip dump per item, per cache generation. Two readers want the same tooltip for the same piece --
--- the red ring's requirement scan and the warbound badge's line scan -- and a cold pass read it twice for
--- every cell in the window (once by slot, once by hyperlink). The dump is kept here, keyed by the link, and
--- both readers take it from here. An empty read is not kept: it means the client has not described the item
--- yet, the callers retry it, and caching the nothing would spend that retry on the same nothing.
-local tipDump = {}
+-- One tooltip dump per item. Two readers want the same tooltip for the same piece -- the red ring's
+-- requirement scan and the warbound badge's line scan -- and a cold pass read it twice for every cell in the
+-- window (once by slot, once by hyperlink). The dump is kept here, keyed by the link, and both readers take
+-- it from here. An empty read is not kept: it means the client has not described the item yet, the callers
+-- retry it, and caching the nothing would spend that retry on the same nothing.
+-- A tooltip is the item's own text and does not change with the reader's level, reputation or profession, so
+-- ClearUnusableCache keeps the dumps: an item's data landing (DropVerdictLink) drops the one dump, and the cap
+-- below bounds the table for a long session.
+local TIP_DUMP_MAX = 1024
+local tipDump, tipDumpN = {}, 0
 -- A link whose tooltip the client was still building when it was asked. It answers nothing, so it is not kept in
 -- tipDump -- but it is remembered here until the item's data lands, or a paint pass over a cold saved box would
 -- pay C_TooltipInfo again for the same piece on every pass. That read is the expensive part of a login: a
 -- record per cell, all of it in one frame.
 local tipPending = {}
+-- Drops one link's tooltip dump and its pending mark: the item's own data landing changes what the
+-- tooltip says.
+local function dropDump(link)
+  if tipDump[link] then tipDump[link] = nil; tipDumpN = tipDumpN - 1 end
+  tipPending[link] = nil
+end
 -- Where the answers about one item are. Every table below is keyed by the item's link, or by that link with the
 -- question's own tail on it ("|class|level|side"), so the item id is the address of everything known about it.
 -- The index is what keeps one arriving item from walking every answer the session has taken: a visit to the
@@ -104,7 +133,12 @@ function ns.TooltipDump(link, bag, slot)
       if GetTime then tipPending[link] = GetTime(); noteKey(link) end
       return nil
     end
+    if not tipDump[link] then
+      if tipDumpN >= TIP_DUMP_MAX then wipe(tipDump); tipDumpN = 0 end
+      tipDumpN = tipDumpN + 1
+    end
     tipDump[link] = data
+    noteKey(link)
   end
   return data
 end
@@ -178,6 +212,12 @@ ns.NotCandidate = {}
 -- ever asks for its item data: without this the box waits for a piece the client never loads, and the ring it is
 -- owed never appears. Asked once per link, wiped with the verdicts.
 local snapAsked = {}
+-- Whether the client had already described the item when its verdict was taken. A verdict on an item whose data
+-- was still streaming is a guess and has to go when the data lands; one taken on a described item is the answer.
+-- Dropping both made the load that our own tooltip read caused throw the whole cache away: every link in it
+-- was forgotten on every open, and the queue behind it asked them all over again. A saved box's final answer
+-- is marked here under its own key too.
+local loadedAt = {}
 
 -- A real equipment slot. "Non-equip" is a slot value too -- every consumable, gem and reagent carries
 -- INVTYPE_NON_EQUIP_IGNORE -- and reading any non-empty equip location as "can be worn" turned the engine's
@@ -191,7 +231,7 @@ end
 -- understood can carry a refusal for a gem or a stack of food, so a reader asks this before believing one.
 function ns.GearLink(link)
   if not link then return false end
-  local _, _, _, equipLoc, _, classID = C_Item.GetItemInfoInstant(link)
+  local _, _, _, equipLoc, _, classID = ns.ItemInstant(link)
   -- A quest object is not worn, even when it happens to carry an equip location: it belongs to a quest, and
   -- its red lines are about the quest, not about whether this character can wear it.
   if classID == Enum.ItemClass.Questitem then return false end
@@ -215,7 +255,7 @@ end
 
 function ns.RedLink(link)
   if not link then return false end
-  local _, _, _, _, _, classID = C_Item.GetItemInfoInstant(link)
+  local _, _, _, _, _, classID = ns.ItemInstant(link)
   if classID == Enum.ItemClass.Recipe then return true end
   if isToyLink(link) then return true end
   -- "Miscellaneous" and "Permanent" are where the things that are used by studying them live: a profession
@@ -236,7 +276,7 @@ end
 -- level number directly.
 function ns.ScanLink(link)
   if not link then return false end
-  local _, _, _, _, _, classID, subID = C_Item.GetItemInfoInstant(link)
+  local _, _, _, _, _, classID, subID = ns.ItemInstant(link)
   if classID == Enum.ItemClass.Recipe then return true end
   if classID == Enum.ItemClass.Glyph then return true end
   if classID == Enum.ItemClass.Weapon then return true end
@@ -264,7 +304,7 @@ function ns.SnapshotCanUse(link, class, lvl, own)
   -- a whole saved box unringed while the very same question, asked a second later, answered "no". A nil costs
   -- one read on the next paint and nothing else.
   local v
-  local _, _, _, equipLoc, _, classID, subID = C_Item.GetItemInfoInstant(link)
+  local _, _, _, equipLoc, _, classID, subID = ns.ItemInstant(link)
   -- The instant read is not always the whole story: links the record kept from a crafted or bonus-dressed
   -- piece come back with an id and nothing else, while the full read has the type and the slot. Asking only
   -- the instant one left every such piece with no answer at all, which is a snapshot quietly unringed.
@@ -300,7 +340,7 @@ function ns.SnapshotCanUse(link, class, lvl, own)
     snapAsked[link] = true
     noteKey(link)
     -- Asked once per link for the session. Every one of these is answered by a load event.
-    local iid = select(1, C_Item.GetItemInfoInstant(link))
+    local iid = select(1, ns.ItemInstant(link))
     if iid then pcall(C_Item.RequestLoadItemDataByID, iid) end
   end
   local rank = ARMOUR_RANK[subID]
@@ -409,8 +449,24 @@ function ns.SnapshotCanUse(link, class, lvl, own)
   -- No level and no engine answer leaves "nothing is known": v stays nil, and the next paint asks again.
   -- A table, not a bare value: a cached nil and an absent key have to stay tellable apart, or a second paint
   -- pays the read again forever.
-  if v ~= nil then snapCan[key] = { v = v } else snapCan[key] = { at = now } end
-  noteKey(key)
+  --
+  -- A final answer is marked loaded for its key, so an arriving item's event leaves it standing the way it
+  -- leaves a described live verdict; the one-shot load ask is dropped with it, since nothing is left to wait
+  -- for. An unanswered question keeps waiting, so the arrival does ask it again.
+  if v ~= nil then
+    snapCan[key] = { v = v }
+    noteKey(key)
+    -- A type-yes from the armour rank is answered before the client has described the piece, and that
+    -- answer knows nothing of the level the piece asks for: kept as final, a low-level character's saved
+    -- box never asked again once the data landed and showed no ring for a level it could not wear yet.
+    -- Only an answer taken on a described item is final; the cold one is dropped and re-asked on arrival.
+    loadedAt[key] = (info ~= nil) and true or false
+    snapAsked[link] = nil
+  else
+    snapCan[key] = { at = now }
+    noteKey(key)
+    loadedAt[key] = nil
+  end
   return v
 end
 
@@ -435,14 +491,9 @@ local function ringableItem(link)
     if hit then return false end
   end
   local ok = ns.RedLink(link) and true or false
-  if id and not ok and select(6, C_Item.GetItemInfoInstant(link)) then noRing[id] = true end
+  if id and not ok and select(6, ns.ItemInstant(link)) then noRing[id] = true end
   return ok
 end
--- Whether the client had already described the item when its verdict was taken. A verdict on an item whose data
--- was still streaming is a guess and has to go when the data lands; one taken on a described item is the answer.
--- Dropping both made the load that our own tooltip read caused throw the whole cache away: every link in it
--- was forgotten on every open, and the queue behind it asked them all over again.
-local loadedAt = {}
 -- Links the client never answered for. Kept apart from the verdicts: a link here has no verdict, and what
 -- is remembered is that asking again is pointless. Without it a cell whose slot the client has no item for
 -- (a snapshot record, a pinned ghost) paid a tooltip read on every repaint and never got an answer to keep.
@@ -453,7 +504,7 @@ local retries = {}
 
 -- The list keyLive reads. Every table forgetItem has to search, and every table a write has to index: see the
 -- note on idKeys above for why this exists at all.
-cacheTables = { unusableCache, warboundCache, hopeless, retries, snapCan, snapAsked, tipPending }
+cacheTables = { unusableCache, warboundCache, hopeless, retries, snapCan, snapAsked, tipPending, tipDump }
 
 -- Everything here answers "what does this item look like right now", so it goes together:
 -- a level, a reputation, a rating or a spec change can move any of these verdicts and none
@@ -487,6 +538,7 @@ end
 
 function ns.DropVerdictLink(link)
   if not link then return end
+  dropDump(link)
   ns.VerdictLinkGen[link] = (ns.VerdictLinkGen[link] or 0) + 1
   ns.VerdictTick = ns.VerdictTick + 1
 end
@@ -496,7 +548,6 @@ function ns.ClearUnusableCache()
   ns.VerdictTick = ns.VerdictTick + 1
   wipe(ns.VerdictLinkGen)
   wipe(noRing)
-  wipe(tipDump)
   wipe(unusableCache)
   wipe(warboundCache)
   wipe(retries)
@@ -505,9 +556,13 @@ function ns.ClearUnusableCache()
   wipe(snapCan)
   wipe(snapAsked)
   wipe(tipPending)
+  -- tooltips are not cleared here (see tipDump above); item type facts go because the item's data landing is
+  -- when a link answered with no class yet gets its class.
+  wipe(itemInstants)
   -- The index describes these tables: a table cleared without it would leave a walk of dead keys in every arriving
-  -- item's path. (keyLive would skip them, but only after looking each one up.)
+  -- item's path. (keyLive would skip them, but only after looking each one up.) The kept tooltips are indexed again.
   wipe(idKeys)
+  for link in pairs(tipDump) do noteKey(link) end
   ns.ClearWarboundMeta()
 end
 
@@ -515,15 +570,35 @@ local function knownVerdict(link)
   return unusableCache[link]
 end
 
+-- The link a cache key belongs to. A snapshot question adds "|class|level|side" to the link, while the link
+-- itself carries "|" of its own (colour codes, "|H", "|h", "|r"), so the tail is matched from the end rather
+-- than cutting at the first bar.
+local function keyLink(key)
+  return key:match("^(.-)|[^|]+|[^|]+|[01]$") or key
+end
+
 -- The answers that were taken while the client had not described the item. Those are guesses and a load event
 -- invalidates them; an answer taken on a described item stands. This is what an unnamed load event drops, and it
--- is the difference between a handful of links asked again and the whole cache.
+-- is the difference between a handful of links asked again and the whole cache. A saved box's type-yes is such
+-- a guess too: kept, a class- or level-restricted piece stayed unringed after its data landed.
 function ns.DropGuesses()
+  local links
+  local function drop(tbl, key)
+    tbl[key] = nil
+    loadedAt[key] = nil
+    links = links or {}
+    links[keyLink(key)] = true
+  end
   for key in pairs(unusableCache) do
-    if loadedAt[key] == false then
-      unusableCache[key] = nil
-      -- Only this link's cells are asked again; every other answer is still the answer it was.
-      ns.VerdictLinkGen[key] = (ns.VerdictLinkGen[key] or 0) + 1
+    if loadedAt[key] == false then drop(unusableCache, key) end
+  end
+  for key in pairs(snapCan) do
+    if loadedAt[key] == false then drop(snapCan, key) end
+  end
+  if links then
+    -- Only these links' cells are asked again; every other answer is still the answer it was.
+    for link in pairs(links) do
+      ns.VerdictLinkGen[link] = (ns.VerdictLinkGen[link] or 0) + 1
     end
   end
 end
@@ -545,7 +620,7 @@ end
 local function keepVerdict(link, bad)
   unusableCache[link] = bad
   noteKey(link)
-  loadedAt[link] = select(6, C_Item.GetItemInfoInstant(link)) and true or false
+  loadedAt[link] = select(6, ns.ItemInstant(link)) and true or false
 end
 
 -- Asking for a verdict costs a tooltip read, and a layout asks for one per cell: a full bank
@@ -575,12 +650,20 @@ local function askNextFrame(link, bag, slot)
   end
 end
 
+-- A frame's read slice is wide enough for a whole bag of links, which is right for a fill that must arrive
+-- in one picture but not for a verdict: one tooltip read is a client call, and after a skill-up a dozen
+-- plans are re-read at once. The drain keeps its own, shorter slice so those land over a few frames
+-- instead of one hitch; the answers are painted when the queue empties either way.
+local DRAIN_SLICE = 0.0015
+
 drain = function()
   armed = false
   ns.ReportEntry()
   -- The queue is what the client's own number sees as the frames after an open: every link it asks for is a
   -- read, and the slices bound how many of them land in one frame.
   local hit, done, hits = false, 0, nil
+  local clock = _G.GetTimePreciseSec
+  local startedAt = clock and clock() or nil
   while done < #queue and not ns.OutOfTime() do
     done = done + 1
     local e = queue[done]
@@ -594,6 +677,7 @@ drain = function()
     if bad or stale[e.link] then hit = true; hits = hits or {}; hits[e.link] = true end
     stale[e.link] = nil
     queued[e.link] = nil
+    if startedAt and (clock() - startedAt) >= DRAIN_SLICE then break end
   end
   if done > 0 then
     local rest = {}
@@ -626,7 +710,7 @@ end
 local RETRY_DELAY, RETRY_MAX = 1, 5
 
 local function unknownItem(link)
-  if select(6, C_Item.GetItemInfoInstant(link)) then return false end
+  if select(6, ns.ItemInstant(link)) then return false end
   local id = tonumber((link or ""):match("item:(%d+)"))
   if id and C_Item.RequestLoadItemDataByID then
     pcall(C_Item.RequestLoadItemDataByID, id)
@@ -641,7 +725,7 @@ local function retryLater(link, bag, slot)
   if n > RETRY_MAX then
     -- A plan is never written off: its tooltip is the only evidence there is, and a read that came back without
     -- the plan's own lines is not "the character can learn it". It stops asking until the next paint asks once.
-    if select(6, C_Item.GetItemInfoInstant(link)) == Enum.ItemClass.Recipe then return end
+    if select(6, ns.ItemInstant(link)) == Enum.ItemClass.Recipe then return end
     -- Asked as often as it is worth asking: the next paint must not pay another read for it.
     hopeless[link] = true
     noteKey(link)
@@ -822,33 +906,75 @@ end
 
 -- The professions this character has, with the skill in each: a plan's requirement names a skill line, and
 -- the number is weighed against the character's own. Read on every ask, because a skill-up moves the
--- number, and a verdict kept from before the skill-up would keep the ring past the skill.
+-- number, and a verdict kept from before the skill-up would keep the ring past the skill. The skill line
+-- is per expansion: the eleventh return of GetProfessionInfo is its full name with the expansion
+-- ("Midnight Blacksmithing", "Dragon Isles Blacksmithing"), while the first is the base name; both are
+-- kept so a requirement naming an expansion is weighed against that expansion's own line alone.
 local function professions()
   local get, info = _G.GetProfessions, _G.GetProfessionInfo
   if not (get and info) then return nil end
   local out = {}
   for _, idx in pairs({ get() }) do
-    local name, _, skill = info(idx)
-    if name and name ~= "" and skill then out[#out + 1] = { name = name, skill = skill } end
+    local name, _, skill, _, _, _, _, _, _, _, line = info(idx)
+    local tier = type(line) == "string" and line ~= "" and line or nil
+    local full = tier or name
+    if full and full ~= "" and skill then
+      out[#out + 1] = { name = full, base = name, tier = tier ~= nil, skill = skill }
+    end
   end
   return out
 end
 
+-- The words the client wraps a profession requirement line in, so the part left before the profession's
+-- own word can be told from the line's own wording. Read from the same format globals skillNeed uses.
+local function skillFormatWords()
+  local wrap = {}
+  local function add(s)
+    if type(s) ~= "string" or s == "" then return end
+    for w in s:gsub("%%%a", " "):lower():gmatch("[^%s%p%d]+") do wrap[w] = true end
+  end
+  add(_G.ITEM_MIN_SKILL)
+  add(_G.ITEM_REQ_SKILL)
+  local lead = requirementLead()
+  if lead ~= "" then wrap[lead] = true end
+  return wrap
+end
+
 -- Whether the skill line the line names is one of the character's, and at what skill. True when the skill
 -- the line asks for is met, false when it is not -- or when the line names a profession the character has
--- never learned -- and nil when the client cannot say.
+-- never learned -- and nil when the client cannot say. A skill line is per expansion ("Midnight
+-- Blacksmithing", "Dragon Isles Blacksmithing"), so the name is matched in full against one alternative
+-- of the line: when only the client's own wording and the profession's base name are left, the line asks
+-- for the profession without naming an expansion; any other word is an expansion's name, and only that
+-- expansion's own line carries it. A line may offer two faction variants separated by a slash. The
+-- client's wording is read from its own globals, so the rule holds in every language.
 local function professionMet(txt, need)
   local list = professions()
   if not list then return nil end
   local low = txt:lower()
-  for _, p in ipairs(list) do
-    local n = p.name:lower()
-    -- The expansion prefix is not always on both reads: "Midnight Leatherworking" names the same skill line
-    -- as "Leatherworking", so the profession's own word is enough too.
-    local tail = n:match("(%S+)$")
-    if (n ~= "" and low:find(n, 1, true))
-       or (tail and #tail >= 3 and low:find(tail, 1, true)) then
-      return p.skill >= need
+  local wrap = skillFormatWords()
+  -- Whether an alternative is the client's wording plus this name alone: a leftover word is an
+  -- expansion's name, which the name itself has to carry to match.
+  local function fits(alt, name)
+    local s, e = alt:find(name, 1, true)
+    if not s then return false end
+    local rest = alt:sub(1, s - 1) .. " " .. alt:sub(e + 1)
+    for w in rest:gmatch("[^%s%p%d]+") do
+      if not wrap[w] then return false end
+    end
+    return true
+  end
+  for alt in (low .. "/"):gmatch("([^/]*)/") do
+    for _, p in ipairs(list) do
+      local tier, base = p.name:lower(), (p.base or ""):lower()
+      if tier ~= "" and fits(alt, tier) then return p.skill >= need end
+      if base ~= "" and base ~= tier and fits(alt, base) then return p.skill >= need end
+      -- A client that did not give the expansion name separately may still print one in the first return
+      -- ("Midnight Blacksmithing"): its own word is tried as the base name, under the same rule.
+      if not p.tier then
+        local tail = tier:match("(%S+)$")
+        if tail and #tail >= 3 and tail ~= tier and fits(alt, tail) then return p.skill >= need end
+      end
     end
   end
   return false
@@ -943,7 +1069,7 @@ end
 -- for pieces the character plainly could not wear, which is what took the ring off every bag at once); a
 -- false is added to what the item's data already said. Everything else is decided by its red requirement line.
 local function engineCannotWear(link)
-  local _, _, _, _, _, classID, subID = C_Item.GetItemInfoInstant(link)
+  local _, _, _, _, _, classID, subID = ns.ItemInstant(link)
   -- Only a worn or wielded piece in the ordinary sense: real armour or a weapon. A quest object, a bag, a toy,
   -- a treatise or a recipe can get a no from this engine for reasons that are not "you cannot wear it" -- a
   -- single use, an "already known", a profession the character does not have -- and so can a shirt, a tabard or
@@ -970,7 +1096,7 @@ local function professionGear(equipLoc, classID)
 end
 
 local function scanRequirements(link, data)
-  local _, _, subType, equipLoc, _, classID = C_Item.GetItemInfoInstant(link)
+  local _, _, subType, equipLoc, _, classID = ns.ItemInstant(link)
   -- The slot's own name, and only when it has one. "INVTYPE_NON_EQUIP_IGNORE" -- the slot of everything that is
   -- not equipment -- is labelled by the client with an empty string, and an empty name matched the empty left text
   -- of a red line that carries no words at all: a treasure's tooltip ends with a red line of that shape, and the
@@ -1018,7 +1144,7 @@ local requirementOnly
 function ringScan(link, data, own)
   -- A plan is learned, not worn: its own rule, and it never asks about the piece the plan makes. Its second
   -- answer says the read could decide at all; a read without the plan's own lines decides nothing.
-  if select(6, C_Item.GetItemInfoInstant(link)) == Enum.ItemClass.Recipe then
+  if select(6, ns.ItemInstant(link)) == Enum.ItemClass.Recipe then
     local blocked, sure = recipeBlocked(data, own)
     return blocked and true or false, sure
   end
@@ -1075,8 +1201,8 @@ requirementOnly = function(link, data)
   if not (data and data.lines) then return false end
   local prefixes = nonLevelPrefixes()
   -- The profession line of profession gear is a requirement without the wording of one: see scanRequirements.
-  local byProfession = professionGear((select(4, C_Item.GetItemInfoInstant(link))),
-                                      (select(6, C_Item.GetItemInfoInstant(link))))
+  local _, _, _, pEquipLoc, _, pClassID = ns.ItemInstant(link)
+  local byProfession = professionGear(pEquipLoc, pClassID)
   for _, line in ipairs(data.lines) do
     if line.leftColor == nil and TooltipUtil and TooltipUtil.SurfaceArgs then
       pcall(TooltipUtil.SurfaceArgs, line)
@@ -1114,7 +1240,7 @@ function ns.IsItemUnusable(bag, slot, link)
     -- player does with it, so its tooltip is never read. A bank of reagents used to pay one read per stack for
     -- an answer that is always no. A consumable keeps its read: the client files some toys as plain consumables,
     -- and a class or profession line on a use-item is a real block.
-    if select(6, C_Item.GetItemInfoInstant(link)) ~= Enum.ItemClass.Consumable then
+    if select(6, ns.ItemInstant(link)) ~= Enum.ItemClass.Consumable then
       keepVerdict(link, false)
       return false
     end
@@ -1177,7 +1303,7 @@ function ns.IsLinkUnusable(link)
   if not ringableItem(link) then
     if unknownItem(link) then return false end
     -- Same rule as the bag read: only a consumable is worth a tooltip here. See ns.IsItemUnusable.
-    if select(6, C_Item.GetItemInfoInstant(link)) ~= Enum.ItemClass.Consumable then
+    if select(6, ns.ItemInstant(link)) ~= Enum.ItemClass.Consumable then
       keepVerdict(link, false)
       return false
     end
@@ -1282,71 +1408,156 @@ end
 -- a tax on every open that began only after the bank had been opened once and never went away. The set it
 -- reads now is the same set the scan would have found: it is built at the one place a key is written (noteKey),
 -- and the id is read out of the key whole, so ids that prefix one another cannot be confused.
+-- The link a cache key belongs to: a snapshot question is the link with "|class|level|side" on its end, and
+-- the link itself carries "|" of its own (colour codes, "|H", "|h", "|r"). Cutting at the first bar chopped
+-- the colour and the name off a full hyperlink, so the fragment matched no key and no cell: the arriving
+-- item's answer was never dropped and its cell never asked again -- a class-restricted cloth piece read
+-- "yes" while the data was cold and stayed unringed until the box was closed and opened.
+local function baseKey(key)
+  return key:match("^(.-)|[^|]+|[^|]+|[01]$") or key
+end
+
+-- One shared answer for an arrival that drops nothing: most load events name an item whose answers are
+-- already final, and building a fresh table for each was pure garbage.
+local NO_LINKS = {}
+
+-- A skill-up can only move the verdict of a plan or a piece of profession gear: their tooltip scan weighs
+-- the character's professions, while a worn piece's answer hangs on level, class and item data instead.
+-- Dropping every verdict on SKILL_LINES_CHANGED was what made one craft skill-up re-read the whole bags.
+local function skillDependent(link)
+  if not link then return false end
+  local _, _, _, equipLoc, _, classID = ns.ItemInstant(link)
+  if classID == Enum.ItemClass.Recipe then return true end
+  return professionGear(equipLoc, classID)
+end
+
+function ns.DropSkillVerdicts()
+  local links, seen = nil, {}
+  local function dropIndex(key)
+    local id = itemIDOf(baseKey(key))
+    if not id then return end
+    local set = idKeys[tostring(id)]
+    if set then
+      set[key] = nil
+      if not next(set) then idKeys[tostring(id)] = nil end
+    end
+  end
+  for key in pairs(unusableCache) do
+    if skillDependent(key) then
+      unusableCache[key], loadedAt[key] = nil, nil
+      dropIndex(key)
+      links = links or {}
+      links[key] = true
+      seen[key] = true
+    end
+  end
+  for key in pairs(snapCan) do
+    local l = baseKey(key)
+    if l then
+      local dep = seen[l]
+      if dep == nil then dep = skillDependent(l); seen[l] = dep end
+      if dep then
+        snapCan[key] = nil
+        dropIndex(key)
+        links = links or {}
+        links[l] = true
+      end
+    end
+  end
+  if not links then return nil end
+  for l in pairs(links) do
+    hopeless[l], retries[l], snapAsked[l], loadedAt[l] = nil, nil, nil, nil
+    dropIndex(l)
+    ns.VerdictLinkGen[l] = (ns.VerdictLinkGen[l] or 0) + 1
+    ns.VerdictTick = ns.VerdictTick + 1
+  end
+  return links
+end
+
+-- The answers a skill-up dropped are read through the same queue as the ones an item's arriving data
+-- moves: the queue is sliced to the frame's time budget and repaints the cells only when the new answers
+-- are in. Painting the dropped links the moment the skill moved read dozens of tooltips inside one frame,
+-- ran out of time halfway through, and left the unanswered ones showing the old ring until the next ask.
+-- A link whose old answer was red is marked stale so its cell is repainted when the new answer is fine.
+function ns.QueueVerdictLinks(links)
+  if not links then return end
+  for l in pairs(links) do
+    stale[l] = true
+    askNextFrame(l)
+  end
+end
+
 local function forgetItem(id)
   if not id then return nil end
-  local links, seen = {}, {}
+  -- Built only when a key still waiting on the arrival names a link: the all-loaded case, which is the
+  -- bulk of a craft or bag open, needs neither table.
+  local links, seen
   local set = idKeys[tostring(id)]
-  -- The link a cache key belongs to: a snapshot question is the link with "|class|level|side" on its end, and
-  -- the link itself carries "|" of its own (colour codes, "|H", "|h", "|r"). Cutting at the first bar chopped
-  -- the colour and the name off a full hyperlink, so the fragment matched no key and no cell: the arriving
-  -- item's answer was never dropped and its cell never asked again -- a class-restricted cloth piece read
-  -- "yes" while the data was cold and stayed unringed until the box was closed and opened.
-  local function base(key)
-    return key:match("^(.-)|[^|]+|[^|]+|[01]$") or key
-  end
-  local function note(key)
-    -- A verdict the client had already described the item for is not a guess, and a load event naming it is not
-    -- news: it is usually the load our own read asked for, arriving a beat later.
-    if loadedAt[key] then return end
-    local l = base(key)
-    if not l or seen[l] then return end
-    seen[l] = true
-    links[#links + 1] = l
-  end
   if set then
     local dead
     for key in pairs(set) do
-      if keyLive(key) then note(key)
-      else dead = dead or {}; dead[#dead + 1] = key end
+      local la = loadedAt[key]
+      -- An answer taken on a described item is final, and a load event naming it is not news: it is usually
+      -- the load our own read asked for, arriving a beat later. Such a key only checks loadedAt -- its
+      -- tables are not searched and its link is not matched. Only a key still waiting on the arrival is
+      -- looked up and noted; one no table holds any more is dropped from the index.
+      if la ~= true then
+        if keyLive(key) then
+          local l = baseKey(key)
+          if not seen then seen = {}; links = {} end
+          if not seen[l] then seen[l] = true; links[#links + 1] = l end
+        else
+          dead = dead or {}; dead[#dead + 1] = key
+        end
+      end
     end
     -- Keys whose answers were dropped by an earlier arrival: nothing holds them any more, and leaving them in the
     -- index would keep the set growing for the whole session.
     if dead then for _, key in ipairs(dead) do set[key] = nil end end
   end
-  for _, l in ipairs(links) do
-    if not loadedAt[l] then
-      unusableCache[l], warboundCache[l], hopeless[l] = nil, nil, nil
-      retries[l], snapAsked[l], loadedAt[l], tipDump[l], tipPending[l] = nil, nil, nil, nil, nil
-    else
-      -- A live verdict taken on a described item stands, but a saved box asking the same piece still has to
-      -- read the tooltip that just arrived, not a dump kept from before.
-      tipDump[l], tipPending[l] = nil, nil
-    end
-  end
-  -- The snapshot keeps one key per question ("link|class|level|side"), and the index holds every one of them under
-  -- the same id, so they are dropped by address. The scan of the whole snapshot table that stood here ran once per
-  -- link and was the other half of the cost this handler used to carry after a bank visit.
-  if set then
-    for key in pairs(set) do
-      local l = base(key)
-      if l and seen[l] and not loadedAt[key] then
-        for i = 1, #cacheTables do cacheTables[i][key] = nil end
-        tipDump[key], loadedAt[key] = nil, nil
+  if links then
+    -- A live verdict taken on a described item stands, but a saved box asking the same piece still has to
+    -- read the tooltip that just arrived, not a dump kept from before.
+    for _, l in ipairs(links) do
+      if not loadedAt[l] then
+        unusableCache[l], warboundCache[l], hopeless[l] = nil, nil, nil
+        retries[l], snapAsked[l], loadedAt[l], tipDump[l], tipPending[l] = nil, nil, nil, nil, nil
+      else
+        tipDump[l], tipPending[l] = nil, nil
       end
     end
+    -- The snapshot keeps one key per question ("link|class|level|side"), and the index holds every one of them under
+    -- the same id, so they are dropped by address. The scan of the whole snapshot table that stood here ran once per
+    -- link and was the other half of the cost this handler used to carry after a bank visit.
+    if set then
+      for key in pairs(set) do
+        local l = baseKey(key)
+        if l and seen[l] and not loadedAt[key] then
+          for i = 1, #cacheTables do cacheTables[i][key] = nil end
+          loadedAt[key] = nil
+        end
+      end
+    end
+    -- A cell that kept the answer it was given has to ask again, but only a cell holding this piece: each of these
+    -- links moves its own number, and the cells of every other piece keep their answers. The whole-cache bump that
+    -- stood here made one item's arrival re-read every cell of both windows, including a bank snapshot that was
+    -- still on screen with nothing of its own to answer.
+    for _, l in ipairs(links) do ns.DropVerdictLink(l) end
   end
-  -- A cell that kept the answer it was given has to ask again, but only a cell holding this piece: each of these
-  -- links moves its own number, and the cells of every other piece keep their answers. The whole-cache bump that
-  -- stood here made one item's arrival re-read every cell of both windows, including a bank snapshot that was
-  -- still on screen with nothing of its own to answer.
-  for _, l in ipairs(links) do ns.DropVerdictLink(l) end
-  return links
+  local out = links or NO_LINKS
+  return out
 end
 
 local ringRepaint
 local ringFrame = CreateFrame("Frame")
 ringFrame:RegisterEvent("ITEM_DATA_LOAD_RESULT")
 ringFrame:SetScript("OnEvent", function(_, _, id)
+  -- A craft or a bag open fires hundreds of these, and most name an item the addon never asked about:
+  -- the index has nothing to forget for them, so the two tables forgetItem builds and its walk are pure
+  -- cost. The miss is counted where forgetItem would have counted it.
+  if id and not idKeys[tostring(id)] then
+    return
+  end
   local links = forgetItem(id)
   if links then
     -- Asked now, painted when the answer is in: the drain repaints the cells that hold these links, so a cell is
@@ -1367,7 +1578,9 @@ ringFrame:SetScript("OnEvent", function(_, _, id)
   if links and not next(links) then
     return
   end
-  if ringRepaint then return end
+  if ringRepaint then
+    return
+  end
   ringRepaint = true
   local tries = 0
   -- The arrival is not always the last word: one pass can still be too early for the item whose event fired it,

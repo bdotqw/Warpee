@@ -106,11 +106,12 @@ function Vault:FullName(e)
   return e.name
 end
 
+-- The two link tables are answers about the link itself -- its item id and whether it is gear -- and no
+-- capture can change them; wiping them made the first hover after every bag update match every stored
+-- hyperlink of every character again.
 local function invalidate()
   wipe(boxCache)
   wipe(countCache)
-  wipe(gearByLink)
-  wipe(idByLink)
   lastMode, lastBag, lastSlots = nil, nil, nil
 end
 
@@ -418,13 +419,14 @@ end
 local function scanBag(bag, prev)
   local num = C_Container.GetContainerNumSlots(bag) or 0
   if num <= 0 then return nil end
+  local infoOf = ns.ContainerInfo or C_Container.GetContainerItemInfo
   local slots, used = {}, 0
   -- The records of the same slots from the last capture of this bag, and only while the bag answers the
   -- same size: a slot number means a different place in a bag that grew or shrank, so nothing in the old
   -- record can be trusted for it.
   local old = (prev and prev.n == num) and prev.slots or nil
   for slot = 1, num do
-    local info = C_Container.GetContainerItemInfo(bag, slot)
+    local info = infoOf(bag, slot)
     if info then
       slots[slot] = packSlot(bag, slot, info, old and old[slot])
       used = used + 1
@@ -551,8 +553,8 @@ end
 
 -- A pattern match and a short string per stored slot, over every character's bags and bank
 -- plus the warband: one hover that misses the count cache walked thousands of records and
--- matched every hyperlink on the way. The answer for a link never changes, and the table is
--- emptied with the count cache it belongs to.
+-- matched every hyperlink on the way. The answer for a link never changes, so it is kept for
+-- the session and not emptied with the count cache.
 local function linkID(link)
   if not link then return nil end
   local id = idByLink[link]
@@ -562,18 +564,46 @@ local function linkID(link)
   return id
 end
 
-local function countIn(sub, itemID)
-  if not (sub and sub.bags) then return 0 end
-  local n = 0
-  for _, entry in pairs(sub.bags) do
-    local slots = entry and entry.slots
-    if slots then
-      for _, d in pairs(slots) do
-        if d.l and linkID(d.l) == itemID then n = n + (d.c or 1) end
-      end
+-- A count per item over one saved container, built on first ask and kept while its bag map lives. Stored
+-- boxes are replaced whole on a full capture, so a new box gets a new index by itself; an in-place touch
+-- clears its entry at the write (see Capture's single-bag path). A hover for one item no longer walks every
+-- stored slot of every character, and the next hover for another item is one lookup per character.
+local boxIndex = setmetatable({}, { __mode = "k" })
+local function dropCountIndex(sub)
+  if sub and sub.bags then boxIndex[sub.bags] = nil end
+end
+
+-- A bag touched in place: its old entry's stacks come off the remembered index and the new entry's go on,
+-- so the boxes beside it keep their index instead of every hover rebuilding them.
+local function countEntry(idx, entry, sign)
+  local slots = entry and entry.slots
+  if not slots then return end
+  for _, d in pairs(slots) do
+    local id = d.l and linkID(d.l)
+    if id then
+      local n = (idx[id] or 0) + sign * (d.c or 1)
+      if n > 0 then idx[id] = n else idx[id] = nil end
     end
   end
-  return n
+end
+
+local function countIn(sub, itemID)
+  if not (sub and sub.bags) then return 0 end
+  local idx = boxIndex[sub.bags]
+  if not idx then
+    idx = {}
+    for _, entry in pairs(sub.bags) do
+      local slots = entry and entry.slots
+      if slots then
+        for _, d in pairs(slots) do
+          local id = d.l and linkID(d.l)
+          if id then idx[id] = (idx[id] or 0) + (d.c or 1) end
+        end
+      end
+    end
+    boxIndex[sub.bags] = idx
+  end
+  return idx[itemID] or 0
 end
 
 function Vault:ItemCounts(itemID)
@@ -677,8 +707,13 @@ function Vault:Capture(mode, only)
     local touched = false
     for bag in pairs(only) do
       if allow[bag] then
+        local old = box.bags[bag]
         local entry = scanBag(bag, keep and box.bags[bag] or nil)
-        if entry then box.bags[bag] = entry; touched = true end
+        if entry then
+          local idx = boxIndex[box.bags]
+          if idx then countEntry(idx, old, -1); countEntry(idx, entry, 1) end
+          box.bags[bag] = entry; touched = true
+        end
       end
     end
     if not touched then return false end

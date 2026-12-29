@@ -1162,6 +1162,32 @@ end
 -- earlier `filterStamp = nil` and this table both bind the same locals.
 FILTERS, PINS, ACTIVE, ORDER, filterStamp = {}, {}, {}, {}, nil
 
+-- Classification is a pure function of the item facts and the current rules. The grouped pass files
+-- every occupied slot through the same handful of links, so the same stack or material used to run the
+-- whole filter walk again for each slot. The cache is wiped whenever ensureFilters rebuilds the rule
+-- tables above, and holds only links whose instant facts have resolved. Rules that read a value which
+-- can move without the item moving name their need here, so the key carries that value: only those
+-- answers depend on it, and a rule without such a token stays cacheable. Stats and the sale lock are
+-- left out of the key and turn the cache off instead, since asking for them per slot is the cost the
+-- cache is meant to spare.
+local classCache, classCacheN = {}, 0
+local CLASS_CACHE_MAX = 512
+local classNeed = {}
+local classNoCache = false
+
+local function scanNeeds(f)
+  if not f then return end
+  if f.stats or f.locked then classNoCache = true end
+  if f.exps or f.expMax then classNeed.exp = true end
+  if f.warbound or f.soulbound then classNeed.wb = true end
+  if f.boa then classNeed.boa = true end
+  if f.toy then classNeed.toy = true end
+  local nodes = f.ors or f.ands or f.nots
+  if nodes then
+    for _, sub in ipairs(nodes) do scanNeeds(sub) end
+  end
+end
+
 local function hasSearch(c) return (c.search or ""):find("%S") ~= nil end
 local function hasPins(c) return type(c.pins) == "table" and next(c.pins) ~= nil end
 
@@ -1193,27 +1219,36 @@ end
 
 local function ensureFilters()
   local list = Cats:List()
-  local parts = {}
-  for i, c in ipairs(list) do
+  -- One flat run of tokens joined once: the same stamp the per-row concat built, without a temporary
+  -- table and a chain of intermediate strings for every row on every pass.
+  local parts, n = {}, 0
+  for _, c in ipairs(list) do
+    -- The stamp is the run of rows in list order with what each one matches, which is the whole of
+    -- what a reclassify depends on. A marker lands in it as an empty part, so moving one rebuilds the
+    -- cache too; that is only a wasted pass, since the bands themselves are read off the list at draw
+    -- time and never cached, so a marker move shows up in the view whether or not the stamp moved.
+    -- prio joins the stamp because it reorders which section claims an item, so a change to it must
+    -- rebuild the classify order below just as a search or a pin change does.
     if type(c) == "table" then
-      -- The stamp is the run of rows in list order with what each one matches, which is the whole of
-      -- what a reclassify depends on. A marker lands in it as an empty part, so moving one rebuilds the
-      -- cache too; that is only a wasted pass, since the bands themselves are read off the list at draw
-      -- time and never cached, so a marker move shows up in the view whether or not the stamp moved.
-      -- prio joins the stamp because it reorders which section claims an item, so a change to it must
-      -- rebuild the classify order below just as a search or a pin change does.
-      parts[i] = (c.id or "") .. "\1" .. (c.search or "") .. "\1" .. tostring(c.enabled)
-                 .. "\1" .. pinPrint(c) .. "\1" .. tostring(c.prio or 0)
+      parts[n + 1], parts[n + 2] = c.id or "", c.search or ""
+      parts[n + 3], parts[n + 4] = tostring(c.enabled), pinPrint(c)
+      parts[n + 5] = tostring(c.prio or 0)
+      n = n + 5
     else
-      parts[i] = "\1\1"
+      parts[n + 1], parts[n + 2] = "", ""
+      n = n + 2
     end
+    parts[n + 1] = "\2"
+    n = n + 1
   end
-  local stamp = table.concat(parts, "\2")
+  local stamp = table.concat(parts, "\1")
   if stamp == filterStamp then return end
   filterStamp = stamp
   wipe(FILTERS)
   wipe(PINS)
   wipe(ACTIVE)
+  wipe(classCache)
+  classCacheN = 0
   ORDER = ORDER or {}
   wipe(ORDER)
   for _, c in ipairs(list) do
@@ -1224,6 +1259,11 @@ local function ensureFilters()
       PINS[idx] = hasPins(c) and c.pins or nil
       ORDER[idx] = idx
     end
+  end
+  classNeed.exp, classNeed.wb, classNeed.boa, classNeed.toy = nil, nil, nil, nil
+  classNoCache = false
+  for i = 1, #ACTIVE do
+    if FILTERS[i] then scanNeeds(FILTERS[i]) end
   end
   -- ORDER is the sequence classify walks its search pass in: highest priority first, list order within
   -- a tie. It is kept apart from ACTIVE (which stays in list order, so order[i] in bucketsCore and the
@@ -1243,25 +1283,85 @@ end
 -- like a live cell reuses b.loc, so a full pass allocates nothing; wb/exp are cleared per slot or
 -- the previous slot's memoized answer leaks.
 local scratch = {}
+-- A gear item's own level does not move while it sits in the bags: it moves with the link (an upgrade, a
+-- different craft quality) or when the world rescales gear (a Timewalking raid, which clears this cache).
+-- Kept per link across passes so a layout pass no longer asks the client for every gear item it files.
+local ilvlCache, ilvlCacheN = {}, 0
+local ILVL_CACHE_MAX = 512
+function Cats.ClearIlvlCache()
+  wipe(ilvlCache)
+  ilvlCacheN = 0
+end
 local scratchLoc = ItemLocation and ItemLocation.CreateEmpty and ItemLocation:CreateEmpty()
 -- Set for the duration of a bucketing pass that needs slot-memory keys (the grouped anti-jump while a
 -- take-items window is open). Off otherwise: reading the instance GUID costs a container lookup per slot,
 -- and a plain pass has no use for it.
 local KEYED = false
+
+-- The link's static facts -- GetItemInfoInstant, the cosmetic flag, the name and the link-only kinds --
+-- are the same on every pass for the same hyperlink, and the grouped view builds a meta for every
+-- occupied slot each time it files the bags: a craft or a bag event pays for the whole picture. Keep
+-- those facts per link, bounded so loose links cannot grow the table without limit. A link the client
+-- has no class for yet (cold item data, pets, keystones) is not kept, so the next pass asks again
+-- rather than holding a blank answer.
+local linkCache = {}
+local linkCacheN = 0
+local LINK_CACHE_MAX = 512
+-- The instant item read, cached per link by ItemRules when it is loaded; a harness that runs this file
+-- alone still gets the client's own call.
+local function itemInstant(v)
+  if ns.ItemInstant then return ns.ItemInstant(v) end
+  return C_Item.GetItemInfoInstant(v)
+end
+local function linkFacts(hl)
+  if not hl then return nil end
+  local s = linkCache[hl]
+  if s then return s end
+  local iItemID, iType, iSub, iEquipLoc, iIcon, iClassID, iSubID = itemInstant(hl)
+  if not iClassID then return nil end
+  local nm = hl:match("%[(.-)%]") or ""
+  s = {
+    id = iItemID,
+    classID = iClassID,
+    subID = iSubID,
+    equipLoc = iEquipLoc,
+    name = nm,
+    text = (nm .. " " .. (iType or "") .. " " .. (iSub or "")):lower(),
+    reagent = iClassID == Enum.ItemClass.Tradegoods or iClassID == Enum.ItemClass.Reagent,
+    keystone = hl:find("keystone:", 1, true) ~= nil,
+    battlepet = hl:find("battlepet:", 1, true) ~= nil
+      or iClassID == Enum.ItemClass.Battlepet
+      or (iClassID == Enum.ItemClass.Miscellaneous and Enum.ItemMiscellaneousSubclass
+          and iSubID == Enum.ItemMiscellaneousSubclass.CompanionPet) or false,
+    cosmetic = (C_Item and C_Item.IsCosmeticItem and C_Item.IsCosmeticItem(hl)) and true or false,
+  }
+  if linkCacheN >= LINK_CACHE_MAX then
+    linkCache = {}
+    linkCacheN = 0
+  end
+  linkCache[hl] = s
+  linkCacheN = linkCacheN + 1
+  return s
+end
+
 local function buildMeta(bag, slot, info)
   local hl = info.hyperlink
   local m = scratch
-  local iItemID, iType, iSub, iEquipLoc, iIcon, iClassID, iSubID
-  if hl then
+  local st = hl and linkFacts(hl)
+  local iItemID, iType, iSub, iEquipLoc, iClassID, iSubID
+  if st then
+    iItemID, iEquipLoc, iClassID, iSubID = st.id, st.equipLoc, st.classID, st.subID
+  elseif hl then
     -- The fifth return is the icon, which neither builder draws: named rather than `_`, because an
     -- undeclared `_` here writes a real global, and a global written by an addon is taint waiting
     -- for a game path to read it.
-    iItemID, iType, iSub, iEquipLoc, iIcon, iClassID, iSubID = C_Item.GetItemInfoInstant(hl)
+    local iIcon
+    iItemID, iType, iSub, iEquipLoc, iIcon, iClassID, iSubID = itemInstant(hl)
   end
   local isGear = iClassID == Enum.ItemClass.Armor or iClassID == Enum.ItemClass.Weapon
-  local nm = (hl and hl:match("%[(.-)%]")) or ""
+  local nm = st and st.name or ((hl and hl:match("%[(.-)%]")) or "")
   m.name = nm
-  m.text = (nm .. " " .. (iType or "") .. " " .. (iSub or "")):lower()
+  m.text = st and st.text or ((nm .. " " .. (iType or "") .. " " .. (iSub or "")):lower())
   m.q = info.quality
   m.count = info.stackCount or 1
   m.classID, m.subID, m.id, m.equipLoc = iClassID, iSubID, iItemID, iEquipLoc
@@ -1281,19 +1381,43 @@ local function buildMeta(bag, slot, info)
   -- container) or anything the client will not answer for, where the itemID stands in.
   m.guid = nil
   if isGear and scratchLoc then
-    scratchLoc:SetBagAndSlot(bag, slot)
-    m.loc = scratchLoc
-    if C_Item.DoesItemExist(scratchLoc) then m.ilvl = C_Item.GetCurrentItemLevel(scratchLoc) end
+    local known = hl and ilvlCache[hl]
+    if known ~= nil then
+      m.ilvl = known
+    else
+      scratchLoc:SetBagAndSlot(bag, slot)
+      m.loc = scratchLoc
+      if C_Item.DoesItemExist(scratchLoc) then
+        m.ilvl = C_Item.GetCurrentItemLevel(scratchLoc)
+        -- Only a positive answer is kept: the client can still be filling in the item's data, and a zero
+        -- cached here would stand for the whole session instead of being asked again on the next pass.
+        if hl and m.ilvl and m.ilvl > 0 then
+          if ilvlCacheN >= ILVL_CACHE_MAX then ilvlCache = {}; ilvlCacheN = 0 end
+          ilvlCache[hl] = m.ilvl
+          ilvlCacheN = ilvlCacheN + 1
+        end
+      end
+    end
   end
   if KEYED and hl then
-    -- The gear branch above already pointed scratchLoc at this slot; reuse it, else set it now.
-    if not m.loc then scratchLoc:SetBagAndSlot(bag, slot) end
-    if C_Item.DoesItemExist(scratchLoc) then m.guid = C_Item.GetItemGUID(scratchLoc) end
+    local guid = ns.SlotGuid and ns.SlotGuid(bag, slot)
+    if not guid then
+      -- The gear branch above already pointed scratchLoc at this slot; reuse it, else set it now.
+      if not m.loc then scratchLoc:SetBagAndSlot(bag, slot) end
+      if C_Item.DoesItemExist(scratchLoc) then guid = C_Item.GetItemGUID(scratchLoc) end
+      if guid and ns.StoreSlotGuid then ns.StoreSlotGuid(bag, slot, guid) end
+    end
+    m.guid = guid
   end
   if isGear and not m.ilvl then
     -- The bare GetDetailedItemLevelInfo went with 12.1.5; the namespace is all that is left.
     local getIL = C_Item.GetDetailedItemLevelInfo
     if getIL and hl then m.ilvl = getIL(hl) end
+  end
+  if st then
+    m.reagent = (bag == ns.reagentBag) or st.reagent
+    m.keystone, m.battlepet, m.cosmetic = st.keystone, st.battlepet, st.cosmetic
+    return m
   end
   m.reagent = (bag == ns.reagentBag) or iClassID == Enum.ItemClass.Tradegoods
               or iClassID == Enum.ItemClass.Reagent
@@ -1329,17 +1453,21 @@ local scratchSnap = {}
 local function buildMetaSnap(bag, d)
   local hl = d.l
   local m = scratchSnap
-  local iItemID, iType, iSub, iEquipLoc, iIcon, iClassID, iSubID
-  if hl then
+  local st = hl and linkFacts(hl)
+  local iItemID, iType, iSub, iEquipLoc, iClassID, iSubID
+  if st then
+    iItemID, iEquipLoc, iClassID, iSubID = st.id, st.equipLoc, st.classID, st.subID
+  elseif hl then
     -- The fifth return is the icon, which neither builder draws: named rather than `_`, because an
     -- undeclared `_` here writes a real global, and a global written by an addon is taint waiting
     -- for a game path to read it.
-    iItemID, iType, iSub, iEquipLoc, iIcon, iClassID, iSubID = C_Item.GetItemInfoInstant(hl)
+    local iIcon
+    iItemID, iType, iSub, iEquipLoc, iIcon, iClassID, iSubID = itemInstant(hl)
   end
   local isGear = iClassID == Enum.ItemClass.Armor or iClassID == Enum.ItemClass.Weapon
-  local nm = (hl and hl:match("%[(.-)%]")) or ""
+  local nm = st and st.name or ((hl and hl:match("%[(.-)%]")) or "")
   m.name = nm
-  m.text = (nm .. " " .. (iType or "") .. " " .. (iSub or "")):lower()
+  m.text = st and st.text or ((nm .. " " .. (iType or "") .. " " .. (iSub or "")):lower())
   m.q = d.q
   m.count = d.c or 1
   m.classID, m.subID, m.id, m.equipLoc = iClassID, iSubID, iItemID, iEquipLoc
@@ -1359,6 +1487,11 @@ local function buildMetaSnap(bag, d)
   m.boa = nil
   m.toy = nil
   m.statset = nil
+  if st then
+    m.reagent = (bag == ns.reagentBag) or st.reagent
+    m.keystone, m.battlepet, m.cosmetic = st.keystone, st.battlepet, st.cosmetic
+    return m
+  end
   m.reagent = (bag == ns.reagentBag) or iClassID == Enum.ItemClass.Tradegoods
               or iClassID == Enum.ItemClass.Reagent
   m.keystone = (hl and hl:find("keystone:", 1, true) ~= nil) or false
@@ -1390,12 +1523,41 @@ local function classify(m, skip)
       end
     end
   end
+  local ck
+  if not classNoCache and not skip and m.link and id and m.classID then
+    local exp, wb, boa, toy
+    if classNeed.exp then exp = ns.MetaExp and ns.MetaExp(m) end
+    if classNeed.wb then wb = ns.MetaWarbound and ns.MetaWarbound(m) end
+    if classNeed.boa then boa = ns.MetaBoA and ns.MetaBoA(m) end
+    if classNeed.toy then toy = ns.MetaToy and ns.MetaToy(m) end
+    ck = m.link .. "\1" .. tostring(m.q) .. "\1" .. tostring(m.ilvl) .. "\1"
+         .. (m.bound and "1" or "0") .. "\1" .. (m.reagent and "1" or "0")
+         .. "\1" .. tostring(exp) .. "\1" .. tostring(wb)
+         .. "\1" .. tostring(boa) .. "\1" .. tostring(toy)
+    local hit = classCache[ck]
+    if hit ~= nil then
+      if hit == false then return nil end
+      return hit
+    end
+  end
   for k = 1, #ORDER do
     local i = ORDER[k]
     if not (skip and skip[i]) then
       local f = FILTERS[i]
-      if f and ns.MatchSearch(m, f) then return i end
+      if f and ns.MatchSearch(m, f) then
+        if ck then
+          if classCacheN >= CLASS_CACHE_MAX then wipe(classCache); classCacheN = 0 end
+          if classCache[ck] == nil then classCacheN = classCacheN + 1 end
+          classCache[ck] = i
+        end
+        return i
+      end
     end
+  end
+  if ck then
+    if classCacheN >= CLASS_CACHE_MAX then wipe(classCache); classCacheN = 0 end
+    if classCache[ck] == nil then classCacheN = classCacheN + 1 end
+    classCache[ck] = false
   end
   return nil
 end
@@ -1411,7 +1573,7 @@ local function metaFromID(itemID)
   -- unfile). Name and quality still come from GetItemInfo (only it has them); a nil name just leaves
   -- the text/quality tokens unmatched, which the class/slot rules do not need.
   local name, _, quality = C_Item.GetItemInfo(itemID)
-  local iID, iType, iSub, equipLoc, _, classID, subID = C_Item.GetItemInfoInstant(itemID)
+  local iID, iType, iSub, equipLoc, _, classID, subID = itemInstant(itemID)
   local m = idMeta
   local nm = name or ""
   m.name = nm
@@ -1541,29 +1703,6 @@ end
 local function reconcile(b, prev, live)
   if not (prev and #prev > 0) then return end
   local slots, used, out = b.slots, {}, {}
-  -- A pass that brought this category nothing it did not already hold is a pure removal: the pieces that
-  -- stood here left and their places are worth holding, since nothing is pushing them out of the way. A
-  -- pass that brought something new is a rebuild instead, and a gap held through a rebuild stands over a
-  -- piece that is not coming back. Counted by item key, not by identity, because a stack's GUID shifts as
-  -- it moves and one arriving of a kind the category already held is still an arrival: only a key the
-  -- category has never seen makes the pass a rebuild.
-  local held = {}
-  for i = 1, #prev do
-    local key = prev[i].nokey
-    if key then held[key] = (held[key] or 0) + 1 end
-  end
-  local fresh = false
-  for k = 1, #slots do
-    local key = slots[k].nokey
-    if key and (held[key] or 0) > 0 then held[key] = held[key] - 1
-    elseif key then fresh = true; break end
-  end
-  -- A rebuild keeps the fresh sort. The memory is only there to hold places for pieces that left, and on a
-  -- pass that brought a piece the category did not hold the piece belongs at its sorted spot, not appended
-  -- after the remembered order, which is what put an arrival at the end of the section until the memory
-  -- reset. Returning here leaves b.slots as the sorted list, and the caller's capture stores that order as
-  -- the next memory, so a later removal still holds its place.
-  if fresh then return end
   -- Round one, for every remembered piece at once: the live slot in the very bag and slot it was
   -- remembered in is that piece. It has to be a round of its own rather than a preference inside the
   -- loop below. Two identical stacks carry the same itemID and a stack's GUID shifts when it moves, so
@@ -1571,35 +1710,71 @@ local function reconcile(b, prev, live)
   -- later one's cell: picking one of two identical stacks up emptied the other one's cell instead.
   local claim, at = {}, {}
   for k = 1, #slots do at[slots[k].bag * 1000 + slots[k].slot] = k end
+  local open = 0
   for i = 1, #prev do
     local p = prev[i]
     local k = at[p.bag * 1000 + p.slot]
-    if k and not used[k] and sameKey(slots[k], p) then
+    -- A held hole does not claim its old place back through the item-key fallback: a twin of the same
+    -- item that moved into that free slot is a live piece, matched by its own entry, and the hole used
+    -- to take the twin's new cell and vanish. Only a hole whose own GUID is still on screen has
+    -- returned and may claim it positionally.
+    local pin = (not p.dummy) or (p.guid and live and live.guid[p.guid] and true or false)
+    if pin and k and not used[k] and sameKey(slots[k], p) then
       used[k], claim[i] = true, k
+    else
+      open = open + 1
     end
   end
-  -- Round two: what is left, in remembered order, matched by key. Among the live slots still free a
-  -- stack of the same size comes first, since its count is the last thing that tells two apart.
-  local pick = {}
-  for i = 1, #prev do
-    local p = prev[i]
-    if not claim[i] then
-      local byCount, byKey
-      for k = 1, #slots do
-        local s = slots[k]
-        if not used[k] and sameKey(s, p) then
-          if not byCount and p.count and s.count == p.count then byCount = k end
-          byKey = byKey or k
+  -- Round two: what is left, matched by key in three sweeps so a held hole cannot take the free cell a
+  -- live twin of the same item now holds. First the pieces whose GUID is still on screen, then the other
+  -- live cells (a stack whose GUID shifted when it moved, or one with no GUID), and only then the held
+  -- holes on the item-key fallback (a piece back through the warband bank carries a fresh GUID). Among
+  -- the live slots still free a stack of the same size comes first, since its count is the last thing
+  -- that tells two apart. A piece that is nowhere on screen has no live slot to match, so its round is
+  -- skipped outright.
+  local pick
+  if open > 0 and live then
+    pick = {}
+    local function sweep(which)
+      for i = 1, #prev do
+        if not claim[i] and not pick[i] then
+          local p = prev[i]
+          local byGuid = p.guid and live.guid[p.guid] or nil
+          local byKey = p.nokey and live.nokey[p.nokey] or nil
+          local take
+          if which == 1 then take = byGuid
+          elseif which == 2 then take = (not p.dummy) and byKey
+          else take = p.dummy and byKey end
+          if take then
+            local byCount, anySlot
+            for k = 1, #slots do
+              local s = slots[k]
+              if not used[k] and sameKey(s, p) then
+                if not byCount and p.count and s.count == p.count then byCount = k end
+                anySlot = anySlot or k
+              end
+            end
+            pick[i] = byCount or anySlot
+            if pick[i] then used[pick[i]] = true end
+          end
         end
       end
-      pick[i] = byCount or byKey
-      if pick[i] then used[pick[i]] = true end
     end
+    sweep(1)
+    sweep(2)
+    sweep(3)
   end
+  local haveFree = false
+  for k = 1, #slots do if not used[k] then haveFree = true; break end end
+  -- Where each claimed slot stands in out, so an arrival can be inserted at its sorted place beside the
+  -- nearest live neighbour instead of being appended after the remembered order. Only a pass with a free
+  -- live slot has arrivals to place, so the rest build no map.
+  local placed = haveFree and {} or nil
   for i = 1, #prev do
     local p = prev[i]
-    local k = claim[i] or pick[i]
+    local k = claim[i] or (pick and pick[i])
     if k then
+      if placed then placed[k] = #out + 1 end
       out[#out + 1] = slots[k]
     elseif not onScreen(live, p) then
       local d = { dummy = true, guid = p.guid, nokey = p.nokey, count = p.count,
@@ -1613,12 +1788,36 @@ local function reconcile(b, prev, live)
     end
     -- The other way out leaves no hole at all, and it is not a removal: the piece is still on screen
     -- somewhere else in this window, it changed category or moved within this one. A gap there would be a
-    -- mark nothing could take, standing over a piece the player can see two cells away. A rebuild never
-    -- reaches this loop: it returns above and keeps the sorted list, so an arrival is never put after the
-    -- remembered order.
+    -- mark nothing could take, standing over a piece the player can see two cells away.
   end
-  for k = 1, #slots do
-    if not used[k] then out[#out + 1] = slots[k] end
+  -- Whatever the remembered order did not claim is an arrival: a piece the category never held or an
+  -- extra stack of one it did. It belongs at its sorted place relative to the live cells already standing,
+  -- never at the cost of the held holes: a pass that brings something new keeps every gap it had rather
+  -- than rebuilding the section and dropping them. Walking the sorted list in order makes consecutive
+  -- arrivals land in their own order too.
+  if haveFree then
+    for k = 1, #slots do
+      if not used[k] then
+        local prevPos
+        for j = k - 1, 1, -1 do
+          if placed[j] then prevPos = placed[j]; break end
+        end
+        local to
+        if prevPos then
+          to = prevPos + 1
+        else
+          for j = k + 1, #slots do
+            if placed[j] then to = placed[j]; break end
+          end
+          to = to or (#out + 1)
+        end
+        table.insert(out, to, slots[k])
+        for j in pairs(placed) do
+          if placed[j] >= to then placed[j] = placed[j] + 1 end
+        end
+        placed[k] = to
+      end
+    end
   end
   b.slots = out
 end
@@ -1989,7 +2188,46 @@ local function folds(m, combine, always)
   return true
 end
 
-local function bucketsCore(snap, snapMode, bagList, reagentBag, memory)
+-- What the rules that place a piece depend on, as one string, for the per-tab bucket cache: the category
+-- list itself (rules, sort overrides, priorities, pins, per-window hides, switches, bands), the global sort,
+-- the fold state and the window. A change in any of them makes the cached tabs miss.
+local function bucketConfigSig(snapMode, snap)
+  local out = { snapMode or "", snap and "s" or "l",
+    tostring(WarpeeDB and WarpeeDB.catSort), (WarpeeDB and WarpeeDB.catCombine) and "c" or "",
+    Cats.foldLifted and "l" or "" }
+  local n = #out
+  local list = Cats:List()
+  for i = 1, #list do
+    local c = list[i]
+    if type(c) == "table" then
+      local pins = ""
+      if type(c.pins) == "table" then
+        local ids
+        for id in pairs(c.pins) do
+          ids = ids or {}
+          ids[#ids + 1] = id
+        end
+        if ids then table.sort(ids); pins = table.concat(ids, ",") end
+      end
+      local hide = 0
+      if type(c.hide) == "table" then
+        if c.hide.bags then hide = hide + 1 end
+        if c.hide.bank then hide = hide + 2 end
+        if c.hide.warband then hide = hide + 4 end
+      end
+      out[n + 1], out[n + 2] = tostring(c.id), c.head and "h" or ""
+      out[n + 3], out[n + 4] = c.div and "d" or "", tostring(c.name)
+      out[n + 5], out[n + 6] = tostring(c.search), tostring(c.sort)
+      out[n + 7], out[n + 8] = tostring(c.prio), c.enabled == false and "0" or "1"
+      out[n + 9], out[n + 10] = c.folded and "f" or "", tostring(hide)
+      out[n + 11] = pins
+      n = n + 11
+    end
+  end
+  return table.concat(out, "\1")
+end
+
+local function bucketsCore(snap, snapMode, bagList, reagentBag, memory, cache, touched)
   ensureFilters()
   -- A memory means this pass reconciles against last pass's slot order, so it must also record the
   -- instance GUIDs the reconcile matches on. The grouped view hands one on every pass: a piece can vanish
@@ -2040,6 +2278,20 @@ local function bucketsCore(snap, snapMode, bagList, reagentBag, memory)
     order[#order + 1] = otherBucket
   end
   local used, total = 0, 0
+  -- The bank and the bags window hand a per-container cache on live passes: a container whose slots still
+  -- hold exactly what its last pass filed replays those filed entries instead of asking buildMeta and
+  -- classify for every slot again. The bank drops its cache when the bank closes or is sorted, the bags
+  -- window when it sorts; the content and rule signatures above make a changed container or changed rule
+  -- list miss.
+  local bucketById, changed
+  if cache and not snap then
+    bucketById = {}
+    -- Per pass, the slots whose contents differ from the cached pass, per container: a cell on any other
+    -- slot of a container the bag event named has nothing new to draw. nil means the whole container
+    -- changed (no cached pass, or the rules changed) and every one of its cells takes the full paint.
+    changed = {}
+    for i = 1, #order do if order[i].id then bucketById[order[i].id] = order[i] end end
+  end
   -- Combine stacks: when on, several slots of one stackable item fold into a single cell that shows the
   -- summed count, so a category is as compact as the items allow rather than one tile per bag slot. Gear,
   -- caged pets and keystones are never merged — each of those is its own piece (a distinct ilvl, pet
@@ -2065,12 +2317,14 @@ local function bucketsCore(snap, snapMode, bagList, reagentBag, memory)
   -- over the folded cell it dissolved. The other picture's order is dropped here and this pass's own
   -- is captured with the fold state it was drawn under.
   if memory and memory.lifted ~= Cats.foldLifted then memory = nil end
+  local cfg
+  if bucketById then cfg = bucketConfigSig(snapMode, snap) end
   -- One buckets pass files a slot from its meta whatever built it: a live container reads it straight,
   -- a snapshot rebuilds the same meta from the record the Vault kept. The sort keys ride on the slot
   -- entry, read off the scratch meta now, since the meta is reused on the next slot and would be gone
   -- by the time the bucket is sorted. rank and exp are only read when the destination's own sort asks
   -- for them, so a plain quality view never pays for a branch match or an expansion lookup.
-  local function file(bag, slot, m)
+  local function file(bag, slot, m, rec)
     local idx = classify(m, skip)
     local dest = (idx and order[idx]) or otherBucket
     -- Fold into the item's existing cell when combining: same id, and not one of the per-piece kinds.
@@ -2083,7 +2337,15 @@ local function bucketsCore(snap, snapMode, bagList, reagentBag, memory)
     if canMerge then
       dest.byId = dest.byId or {}
       local prev = dest.byId[m.id]
-      if prev then prev.count = prev.count + (m.count or 1); prev.folded = true; return end
+      if prev then
+        prev.count = prev.count + (m.count or 1); prev.folded = true
+        if rec then
+          rec[#rec + 1] = { destId = dest.id, mergeId = m.id, bag = bag, slot = slot,
+            q = m.q or -1, ilvl = m.ilvl or 0, name = m.name or "", count = m.count or 1,
+            guid = m.guid, nokey = m.id, canMerge = true }
+        end
+        return
+      end
     end
     local entry = {
       bag = bag, slot = slot, q = m.q or -1, ilvl = m.ilvl or 0, name = m.name or "",
@@ -2103,35 +2365,191 @@ local function bucketsCore(snap, snapMode, bagList, reagentBag, memory)
     end
     dest.slots[#dest.slots + 1] = entry
     if canMerge then dest.byId[m.id] = entry end
+    if rec then
+      rec[#rec + 1] = { destId = dest.id, bag = bag, slot = slot, q = entry.q, ilvl = entry.ilvl,
+        name = entry.name, count = entry.count, guid = entry.guid, nokey = entry.nokey,
+        rank = entry.rank, exp = entry.exp, canMerge = canMerge }
+    end
   end
   -- A snapshot has no live container, so its slots and their contents come from the Vault instead:
   -- the same bag ids the grid walks, each packed slot turned back into a classify meta. used and total
   -- are taken from the Vault's own tallies, not counted here, so the Empty section's free-space count
   -- matches the grid's for a cached character exactly. snapMode names the Vault store ("bags", "bank",
   -- "warband"), so the bank groups its own snapshot rather than the bags'.
-  local function tally(bag)
+  -- Replay one cached tab's filed entries onto this pass's fresh buckets. Nothing in a template is
+  -- shared with the pass: every entry the reconcile or the fold representative may rewrite is a copy.
+  local function replayEntry(t)
+    local dest = bucketById[t.destId]
+    if dest then
+      local prev = t.mergeId and dest.byId and dest.byId[t.mergeId]
+      if prev then
+        prev.count = prev.count + t.count
+        prev.folded = true
+      else
+        local entry = { bag = t.bag, slot = t.slot, q = t.q, ilvl = t.ilvl, name = t.name,
+                        count = t.count, guid = t.guid, nokey = t.nokey,
+                        rank = t.rank, exp = t.exp }
+        dest.slots[#dest.slots + 1] = entry
+        if t.canMerge or t.mergeId then
+          dest.byId = dest.byId or {}
+          dest.byId[t.nokey] = entry
+        end
+      end
+    end
+  end
+  local function replay(rec, n)
+    for i = 1, #rec do replayEntry(rec[i]) end
+    used = used + (n or 0)
+  end
+  local function tally(bag, useCache)
+    local infoOf = ns.ContainerInfo or C_Container.GetContainerItemInfo
     if snap then
       local num = ns.Vault:Count(snapMode, bag) or 0
       total = total + num
       used = used + (ns.Vault:Used(snapMode, bag) or 0)
       for slot = 1, num do
         local d = ns.Vault:Slot(snapMode, bag, slot)
-        if d and d.l then file(bag, slot, buildMetaSnap(bag, d)) end
+        if d and d.l then
+          local m = buildMetaSnap(bag, d)
+          file(bag, slot, m)
+        end
       end
     else
       local num = C_Container.GetContainerNumSlots(bag) or 0
       total = total + num
-      for slot = 1, num do
-        local info = C_Container.GetContainerItemInfo(bag, slot)
-        if info and (info.hyperlink or info.itemID) then
-          used = used + 1
-          file(bag, slot, buildMeta(bag, slot, info))
+      if useCache then
+        -- One walk of the slots tells whether the container changed at all and, on a miss, which slots
+        -- did: every slot's facts are compared field by field against the cached pass, and the infos kept
+        -- here are the ones the filing reads, so a hit builds no key and a miss reads the container once.
+        -- The instance GUID is not part of the comparison: the container's GUID cache is dropped with the
+        -- bag on the change event and refilled by the filing, so it would read empty here and mark every
+        -- slot with a unique instance as changed on every pass after a change. The link, count, quality
+        -- and bound already name the piece; a swap for an identical one leaves the same picture anyway.
+        local hit = useCache[bag]
+        local prev = hit and hit.cfg == cfg and hit.slots or nil
+        -- A container no event named keeps last pass's filed entries without a slot walk: the pass
+        -- that heard about it already compared every slot, and its cached facts are still what the
+        -- client answers. A slot still waiting for its link is the one thing that can fill in with
+        -- no event, so a pass that kept one falls back to the walk below.
+        if touched and touched[bag] == nil and prev and not hit.partial and hit.num == num then
+          if changed then changed[bag] = {} end
+          replay(hit.rec, hit.used)
+          return
+        end
+        local infos, tslots, n = {}, {}, 0
+        local diff = not prev and true or nil
+        local changedSlots, dead, partial
+        for slot = 1, num do
+          local info = infoOf(bag, slot)
+          if info and (info.hyperlink or info.itemID) then
+            if not info.hyperlink then partial = true end
+            n = n + 1
+            infos[n], tslots[n] = info, slot
+            if prev then
+              local p = prev[slot]
+              local link = info.hyperlink or info.itemID
+              local count = info.stackCount or info.count or 1
+              local bound = info.isBound and true or false
+              if not (p and p.link == link and p.count == count and p.q == info.quality
+                      and p.bound == bound) then
+                changedSlots = changedSlots or {}
+                changedSlots[slot] = true
+              end
+            end
+          elseif prev and prev[slot] then
+            changedSlots = changedSlots or {}
+            changedSlots[slot] = true
+            -- An emptied slot keeps no facts row: a reused table must not carry it into the next pass.
+            prev[slot] = nil
+          end
+        end
+        if prev then
+          for slot in pairs(prev) do
+            if slot > num then
+              changedSlots = changedSlots or {}
+              changedSlots[slot] = true
+              dead = dead or {}
+              dead[#dead + 1] = slot
+            end
+          end
+        end
+        if prev and hit.num == num and not changedSlots then
+          -- An empty slot set, not nil: the window may still name this container as touched by the event,
+          -- and every cell on it then has nothing new to draw.
+          if changed then changed[bag] = {} end
+          replay(hit.rec, hit.used)
+          return
+        end
+        if changed then changed[bag] = diff or changedSlots or {} end
+        if dead then for i = 1, #dead do prev[dead[i]] = nil end end
+        -- A changed container still keeps the cached entries of the slots whose facts did not move: only
+        -- the slots that differ (or have no template) are built and classified again. An unchanged slot
+        -- hands its cached record and its facts row straight to this pass: the previous pass is done and
+        -- nothing else holds them, so both are rewritten for this pass rather than poured anew.
+        -- The cached entries run in slot order, as this walk does, so a slot's template is found by
+        -- moving one cursor forward instead of building a slot-to-template map on every miss.
+        local trec = prev and hit.rec
+        local tn, tj = trec and #trec or 0, 0
+        local rec = {}
+        local slots = prev or {}
+        for i = 1, n do
+          local slot, info = tslots[i], infos[i]
+          local p = prev and prev[slot]
+          local t
+          if trec then
+            local j = tj + 1
+            while j <= tn and (trec[j].slot or 0) < slot do j = j + 1 end
+            tj = j
+            if j <= tn and trec[j].slot == slot then t = trec[j] end
+          end
+          if t and changedSlots and changedSlots[slot] then t = nil end
+          local guid
+          if t then
+            rec[#rec + 1] = t
+            replayEntry(t)
+            guid = t.guid
+          else
+            local m = buildMeta(bag, slot, info)
+            file(bag, slot, m, rec)
+            guid = m.guid
+          end
+          -- The stored facts are the ones the walk read, with the GUID the filing has just recorded: the next
+          -- pass compares against them and an unchanged container hits from then on.
+          if not prev then
+            slots[slot] = { link = info.hyperlink or info.itemID,
+              count = info.stackCount or info.count or 1, q = info.quality,
+              bound = info.isBound and true or false, guid = guid }
+          else
+            if not p then
+              p = { link = info.hyperlink or info.itemID,
+                count = info.stackCount or info.count or 1, q = info.quality,
+                bound = info.isBound and true or false }
+              slots[slot] = p
+            elseif not t then
+              p.link, p.q = info.hyperlink or info.itemID, info.quality
+              p.count = info.stackCount or info.count or 1
+              p.bound = info.isBound and true or false
+            end
+            p.guid = guid
+          end
+        end
+        used = used + n
+        useCache[bag] = { cfg = cfg, rec = rec, used = n, slots = slots, num = num,
+                         partial = partial }
+      else
+        for slot = 1, num do
+          local info = infoOf(bag, slot)
+          if info and (info.hyperlink or info.itemID) then
+            used = used + 1
+            local m = buildMeta(bag, slot, info)
+            file(bag, slot, m)
+          end
         end
       end
     end
   end
-  for _, bag in ipairs(bagList) do tally(bag) end
-  if reagentBag then tally(reagentBag) end
+  for _, bag in ipairs(bagList) do tally(bag, bucketById and cache) end
+  if reagentBag then tally(reagentBag, bucketById and cache) end
   -- Each bucket sorts by its own resolved mode: a category's override, or the global fall-through.
   -- The comparator only reads keys file() filled for that mode, so mixing modes across sections in one
   -- pass is free. Sorted before reconcile so the holes insert into the settled order.
@@ -2145,7 +2563,7 @@ local function bucketsCore(snap, snapMode, bagList, reagentBag, memory)
           local key = snapMode .. "\1" .. (order[i].id or "?") .. "\1" .. e.nokey
           local old = foldRep[key]
           if old and (old.bag ~= e.bag or old.slot ~= e.slot) then
-            local info = C_Container.GetContainerItemInfo(old.bag, old.slot)
+            local info = (ns.ContainerInfo or C_Container.GetContainerItemInfo)(old.bag, old.slot)
             if info and info.itemID == e.nokey then
               e.bag, e.slot, e.guid = old.bag, old.slot, nil
             else
@@ -2190,21 +2608,22 @@ local function bucketsCore(snap, snapMode, bagList, reagentBag, memory)
     -- items all just left) still draws, so the transfer leaves gaps rather than collapsing the section.
     if order[i].empty or #order[i].slots > 0 then out[#out + 1] = order[i] end
   end
+  if changed then cache.changed = changed end
   return out, used, total
 end
 
 -- Every occupied bag slot into its section, sections that hold anything returned in list order.
 -- The reagent bag is always included, since cat-view is a full-inventory grouping.
-function Cats:Buckets(bags, memory)
-  return bucketsCore(bags and bags.snap, "bags", ns.playerBags, ns.reagentBag, memory)
+function Cats:Buckets(bags, memory, cache, touched)
+  return bucketsCore(bags and bags.snap, "bags", ns.playerBags, ns.reagentBag, memory, cache, touched)
 end
 
 -- The bank's grouping: the same rules over the bank or warband containers instead of the bags. mode
 -- is "bank" or "warband" (the Vault store and the container set both key on it) and snap picks the
 -- cached-character store. No reagent bag is appended: the bank has none. The container id list is
 -- handed in by the caller, which owns the BANK_MAIN / WARBAND tables.
-function Cats:BankBuckets(mode, snap, bagList, memory)
-  return bucketsCore(snap, mode, bagList or {}, nil, memory)
+function Cats:BankBuckets(mode, snap, bagList, memory, cache, touched)
+  return bucketsCore(snap, mode, bagList or {}, nil, memory, cache, touched)
 end
 
 -- The bags the editor's counts read: cat-view always includes the reagent bag, so the count

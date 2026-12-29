@@ -1143,7 +1143,6 @@ ev:RegisterEvent("BAG_UPDATE_COOLDOWN")
 ev:RegisterEvent("SPELL_UPDATE_COOLDOWN")
 ev:RegisterEvent("PLAYER_REGEN_ENABLED")
 ev:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
-ev:RegisterEvent("PLAYER_INTERACTION_MANAGER_FRAME_HIDE")
 -- Login and /reload are new sessions for the row: the old list must not stand in the window that
 -- reopens on them, so the band is wiped and taken away with the world coming up, not on the next
 -- close. A plain zone-in (both args false) leaves the list alone.
@@ -1187,7 +1186,15 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2)
     soon()
     return
   end
-  if event == "BAG_UPDATE_DELAYED" or event == "PLAYER_INTERACTION_MANAGER_FRAME_HIDE" then
+  -- BAG_UPDATE_DELAYED is the whole-inventory pass: every change the bags see ends here. The extra
+  -- pass PLAYER_INTERACTION_MANAGER_FRAME_HIDE once shared it was meant to settle the row on the way
+  -- out of a visit window, since counting is held back while a bank or the mail is up. But it ran for
+  -- every interaction -- a profession window going away with nothing moved swept every bag for a row
+  -- that stood where it was.
+  if event == "BAG_UPDATE_DELAYED" then
+    -- A sweep already waiting for the burst is about to read every bag in full anyway, so the
+    -- delayed event widens that one pass rather than running a second sweep beside it.
+    if queued then pendingAll = true; return end
     detect()
     Rec:Refresh()
     return

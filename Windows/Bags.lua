@@ -29,6 +29,96 @@ function ns.IsPlayerBag(id)
   return OWN_BAGS[id] == true
 end
 
+-- One slot read per bag, kept until that bag changes. Asking the client what sits in a slot costs far
+-- more than a table hit, and one pass reads the same slots several times: the snapshot, the categories,
+-- the sell coin, the cells; and a bank pass walks every slot of every tab, so a slot the client answers
+-- as empty is remembered too instead of asked again on the next pass. A bag event names the bag it
+-- touched, so only that bag's table is dropped and the others stay warm across the event; the bank's
+-- tabs arrive through ContainerInfoForget/ContainerInfoForgetBank, a slot lock through
+-- ContainerInfoForgetSlot, and opening or closing the bank drops every bank tab. An occupied record is
+-- kept only with its link: one whose item data has not reached the client yet is asked again on the
+-- next pass so its link can arrive. Any other container (guild) is always read live.
+local infoGen, infoPass, infoBag = nil, {}, {}
+
+-- Player bags and the bank's containers are kept; anything else the client answers for is read live.
+local function cacheable(bag)
+  if OWN_BAGS[bag] == true then return true end
+  return ns.IsBankContainer ~= nil and ns.IsBankContainer(bag) == true
+end
+
+-- The instance GUID of the piece in a cached slot, kept across passes: a grouped pass reads it for every
+-- slot it files, and the slot answers the same GUID until the bag changes. Kept for the same containers
+-- as ContainerInfo -- their changes name the bag through ContainerInfoForget -- and only a real GUID,
+-- since a slot the client cannot answer for yet must be asked again rather than remembered as empty.
+local guidBag = {}
+function ns.SlotGuid(bag, slot)
+  if not cacheable(bag) then return nil end
+  local bin = guidBag[bag]
+  return bin and bin[slot] or nil
+end
+function ns.StoreSlotGuid(bag, slot, guid)
+  if not (guid and cacheable(bag)) then return end
+  local bin = guidBag[bag]
+  if not bin then bin = {}; guidBag[bag] = bin end
+  bin[slot] = guid
+end
+
+function ns.ContainerInfoForget(bag)
+  if bag ~= nil then infoBag[bag] = nil; guidBag[bag] = nil else guidBag = {} end
+  infoPass = {}
+end
+
+-- The bank's slot-changed events name no tab, and opening or closing the bank can bring slots that
+-- changed while it was shut: drop every bank container and the pass cache.
+function ns.ContainerInfoForgetBank()
+  if ns.IsBankContainer then
+    for bag in pairs(infoBag) do if ns.IsBankContainer(bag) then infoBag[bag] = nil end end
+    for bag in pairs(guidBag) do if ns.IsBankContainer(bag) then guidBag[bag] = nil end end
+  end
+  infoPass = {}
+end
+
+-- A lock that starts or lands names one slot, not the bag it sits in: drop just that slot from the bag
+-- and from the pass cache so the next pass reads it again, and every other slot in the bag stays warm.
+function ns.ContainerInfoForgetSlot(bag, slot)
+  if bag == nil or slot == nil then return end
+  local bin = infoBag[bag]
+  if bin then bin[slot] = nil end
+  infoPass[bag * 1000 + slot] = nil
+end
+
+function ns.ContainerInfo(bag, slot)
+  if not cacheable(bag) then return C_Container.GetContainerItemInfo(bag, slot) end
+  local gen = ns.Bags and ns.Bags.bagGen or 0
+  if infoGen ~= gen then infoGen, infoPass = gen, {} end
+  local key = bag * 1000 + slot
+  local hit = infoPass[key]
+  if hit ~= nil then
+    if hit == false then return nil end
+    return hit
+  end
+  local bin = infoBag[bag]
+  if not bin then bin = {}; infoBag[bag] = bin end
+  local info = bin[slot]
+  if info ~= nil then
+    if info == false then info = nil end
+  else
+    info = C_Container.GetContainerItemInfo(bag, slot)
+    if info and info.hyperlink then
+      local copy = {}
+      for k, v in pairs(info) do copy[k] = v end
+      bin[slot] = copy
+      info = copy
+    elseif not info then
+      -- A slot the client calls empty stays empty until this bag is forgotten: every change to the bag
+      -- arrives with its own event, and that event drops the bag's table (see the note above).
+      bin[slot] = false
+    end
+  end
+  infoPass[key] = info or false
+  return info
+end
+
 -- What a bag item is, by the client's own class and subclass: a quiver and an ammo pouch are class 11 and
 -- a soul bag is class 1 (Container), subclass 1 (Soul Bag) -- the class alone is not enough to tell a soul
 -- bag from an ordinary bag. Both are a property of the bag, not of the slot it stands in -- the player may
@@ -1602,6 +1692,8 @@ function Bags:Restyle()
 end
 
 function Bags:Layout(capture, light, force)
+  -- Cells are about to move: whatever CellUnderCursor answered for the old grid is stale.
+  self.cuSeq = (self.cuSeq or 0) + 1
   applyDensity(self.iconSize)
   -- Cleared here as well as around the dim call below: a pass that took an error between the two must not
   -- leave the next interaction edge thinking a full pass is still in flight.
@@ -1609,7 +1701,10 @@ function Bags:Layout(capture, light, force)
   ns.ReportEntry()
   self:Build()
   if not (self.frame and self.content and self.gaugeBg and self.gaugeFill
-          and self.gridBg and self.money and self.reagentLabel) then return end
+          and self.gridBg and self.money and self.reagentLabel) then
+    self.cuSeq = (self.cuSeq or 0) + 1
+    return
+  end
   -- A theme, font, badge or marker change bumps styleGen, and the paint guards read it (ns.ApplyItemFont,
   -- the badge layout) rather than any per-cell key. A pass that repaints only the cells whose contents moved
   -- would then never ask an untouched cell to dress for the new style, so every link is dropped once when
@@ -1623,6 +1718,10 @@ function Bags:Layout(capture, light, force)
       -- repaint: the bump already did (see paintStamp in Items/ItemButton.lua). The links go too, because
       -- everything that reads a cell's link has to look again.
       for _, b in ipairs(self.pool) do b.link = nil end
+    end
+    if self.vpool then
+      -- The saved box's own pool is dressed by the same pass and has to be redrawn for the new style too.
+      for _, b in ipairs(self.vpool) do b.link = nil end
     end
   end
   local cols = self.cols
@@ -1709,6 +1808,34 @@ function Bags:Layout(capture, light, force)
   -- Read once for the pass: every cell is dressed for this one view, so the flag is compared against the
   -- cell's own below rather than asked per cell.
   local cat = self:CatMode()
+  -- The grouped view keeps a cell by the slot it stands for, not by its place in the list: when a section
+  -- gains or loses a piece the cells behind it move, and a positional pool would hand each of them a
+  -- different item and repaint the lot. The map lives on the window while the grouped view is up and is
+  -- seeded from the grid's pool the first time the view changes. Snapshots keep their own pool.
+  local catCells = (cat and not self.snap and self.pool) and true or nil
+  local catMap, catUsed, catOrder, catOwner
+  if catCells then
+    catMap = self.catCells
+    if not catMap then
+      catMap = {}
+      for _, b in ipairs(self.pool) do
+        if b.wpeBag and b.wpeSlot then
+          local key = b.wpeBag * 1000 + b.wpeSlot
+          if not catMap[key] then catMap[key] = b end
+        end
+      end
+      self.catCells = catMap
+    else
+      -- A cell the grid has since handed to another slot is no longer the grouped view's to keep.
+      for key, b in pairs(catMap) do
+        if not b.wpeBag or not b.wpeSlot or (b.wpeBag * 1000 + b.wpeSlot) ~= key then
+          catMap[key] = nil
+        end
+      end
+    end
+    catUsed, catOrder, catOwner = {}, {}, {}
+    for key, b in pairs(catMap) do catOwner[b] = key end
+  end
 
   -- What kind of run each bag makes, filled by the bag loop below before any cell is placed. The colour a
   -- cell is ringed in is read off its bag, and not off the item in it: a player who swaps a quiver or a soul
@@ -1747,10 +1874,54 @@ function Bags:Layout(capture, light, force)
     self.bagIDs = ids
   end
 
+  -- Whether a bag the pass heard about holds the same piece in this slot as the pass before: the
+  -- bucketer lists the slots whose contents changed, so every other slot of that bag has nothing new
+  -- to draw. No cached pass, or a changed rule list, marks the whole bag and answers false here.
+  local function slotSame(slots, bag, slot)
+    local set = slots and slots[bag]
+    return set ~= nil and set ~= true and set[slot] ~= true
+  end
+
   local function place(bag, slot, x, y, forceCount)
-    i = i + 1
-    local b = self:Acquire(i)
-    if not b then return end
+    local b
+    if catCells then
+      local key = bag * 1000 + slot
+      b = catMap[key]
+      if b and (catUsed[b] or catOwner[b] ~= key) then b = nil; catMap[key] = nil end
+      if not b then
+        -- Prefer a cell no other slot claims this pass. Under pressure take one whose slot has not been
+        -- placed yet; the old owner takes another cell when its turn comes.
+        for k = 1, #self.pool do
+          local c = self.pool[k]
+          if c and not catUsed[c] and catOwner[c] == nil then b = c; break end
+        end
+        if not b then
+          for k = 1, #self.pool do
+            local c = self.pool[k]
+            if c and not catUsed[c] then
+              local old = catOwner[c]
+              if old then catMap[old] = nil; catOwner[c] = nil end
+              b = c; break
+            end
+          end
+        end
+        if not b then
+          if InCombatLockdown() then self.cold = true; return end
+          b = ns.CreateBagItemButton(self.content)
+          self.pool[#self.pool + 1] = b
+        end
+        if not b then return end
+        catMap[key] = b
+        catOwner[b] = key
+      end
+      catUsed[b] = true
+      i = i + 1
+      catOrder[i] = b
+    else
+      i = i + 1
+      b = self:Acquire(i)
+      if not b then return end
+    end
     local h = b.holder
     local rebound = (b.wpeBag ~= bag or b.wpeSlot ~= slot)
     if rebound then
@@ -1785,8 +1956,8 @@ function Bags:Layout(capture, light, force)
     -- slot bound to this cell, the view the cell is drawn in (the reagent ring reads it), the folded
     -- count standing in for the slot's own, or the run the cell's bag makes (the quiver and the soul bag
     -- wear a ring of their own). A style change (theme, font, badges, markers) bumps styleGen,
-    -- and Layout drops every link once for it. A snapshot cell repaints off its own key, so it keeps the
-    -- drop: its record carries more than the live cell's key spells out.
+    -- and Layout drops every link once for it. A snapshot cell's own paint guard compares the record it was
+    -- drawn from, its bag and the style generation as well, so it keeps the same drop-only rules here.
     local run, kind = runOf[bag], kindOf[bag]
     -- A cell that merely changed hands keeps its paint: the guard inside the paint compares the link and every
     -- fact it reads off the slot, so a cell handed another slot that holds the same piece has nothing to redraw,
@@ -1801,7 +1972,7 @@ function Bags:Layout(capture, light, force)
     -- never had one written. One spelling on both sides, or the comparison is true forever.
     local cellRun, cellKind = b.wpeRun or false, b.wpeKind or false
     local nowRun, nowKind = run or false, kind or false
-    if self.snap or cellCat ~= (cat or false) or b.wpeForce ~= forceCount
+    if cellCat ~= (cat or false) or b.wpeForce ~= forceCount
        or cellRun ~= nowRun or cellKind ~= nowKind then
       b.link = nil
     end
@@ -1820,8 +1991,15 @@ function Bags:Layout(capture, light, force)
     -- goes back to the reagent-bag rule.
     b.wpeCat = cat or false
     h:Show(); b:Show()
+    local passDirty = self.passDirty
     if self.snap then
       ns.PaintVaultButton(b, ns.Vault:Slot("bags", bag, slot), bag, forceCount, kind)
+    elseif passDirty and not forcePaint and not rebound and b.link ~= nil
+           and (not passDirty[bag] or slotSame(self.passSlots, bag, slot)) then
+      -- The cat pass names the bags that changed and the slots inside them whose contents differ; a
+      -- cell that stayed on the same untouched slot still has the facts its last paint read, so only
+      -- the crop needs its usual check.
+      ns.ApplyIconZoom(b)
     else
       ns.UpdateItemButton(b, forcePaint)
     end
@@ -1832,6 +2010,9 @@ function Bags:Layout(capture, light, force)
   -- is parked hidden. The pool and its counter belong to this pass, so the turn is taken from here and
   -- handed to the grouped layout as a second placer rather than as a counter of its own.
   local function park()
+    -- Cells kept by slot need no turn for a held hole: the slot is simply not placed and its cell is
+    -- hidden by the tail, while every cell behind it stays where it is. The positional pool still does.
+    if catCells then return end
     i = i + 1
     local b = self:Acquire(i)
     if b then
@@ -1870,6 +2051,8 @@ function Bags:Layout(capture, light, force)
     -- The grouped anti-jump memory belongs to the grouped view: drop it on the way out, so a switch back
     -- into groups does not reconcile against a stale order from before the grid was shown.
     self.catMemory, self.catHold = nil, nil
+    -- The grouped view's cells are rebuilt from the grid's pool the next time it opens.
+    self.catCells = nil
     if self.catFree then self.catFree:Hide() end
     local hide = self.hideReagents and true or false
     local merge = (not hide) and self.mergeReagents and true or false
@@ -2138,6 +2321,21 @@ function Bags:Layout(capture, light, force)
   local curH = self:CurrencyMeasure(size, gap, cols)
   if curH > 0 then contentH = contentH + curH end
 
+  if catCells then
+    -- Placed cells first in display order, then every cell this pass did not use: the loops over the
+    -- shown cells and the hide pass below read the pool by place.
+    local old = self.pool
+    local out = {}
+    for k = 1, i do out[k] = catOrder[k] end
+    for k = 1, #old do
+      local b = old[k]
+      if b and not catUsed[b] then out[#out + 1] = b end
+    end
+    self.pool = out
+    for key, b in pairs(catMap) do
+      if not catUsed[b] or catOwner[b] ~= key then catMap[key] = nil end
+    end
+  end
   local active, idle = self:Pool(), (self.snap and self.pool or self.vpool)
   for j = i + 1, #active do active[j].holder:Hide() end
   for _, b in ipairs(idle) do if b.holder:IsShown() then b.holder:Hide() end end
@@ -2147,6 +2345,7 @@ function Bags:Layout(capture, light, force)
     self.shown, self.used, self.total = i, used, total
     self:Resize(contentH)
     self:CurrencyPlace(size, gap, self.viewH or gridH, true)
+    self.cuSeq = (self.cuSeq or 0) + 1
     return
   end
   -- The clean-up button acts on the live grid slots (sort + stack merge) whatever view is shown. In the
@@ -2203,6 +2402,7 @@ function Bags:Layout(capture, light, force)
   -- pass has placed the cells; while hidden they queue themselves again for the open.
   if queuedNew then self:RefreshNewItems() end
   if queuedCool then self:RefreshCooldowns() end
+  self.cuSeq = (self.cuSeq or 0) + 1
   self:RefreshHoverTip()
 end
 
@@ -2336,6 +2536,14 @@ function Bags:Resume()
   -- The warm open's own VendorState (at its tail) is the only pass over the cells this open makes, so the
   -- mark that says "a full pass is running" must be down here whatever the last pass left behind.
   self.inPass = nil
+  -- The anti-jump memory was dropped when the window hid, and a warm open runs no full pass to build it
+  -- again: a piece that leaves right after the open would reconcile against nothing and draw no crosshair,
+  -- while every later one would. A warm open only happens while nothing in the bags changed (a dirty bag
+  -- sends the open to the full pass), so the picture resumed onto is the one the last full pass filed:
+  -- take the memory back from those buckets.
+  if self:CatMode() and not self.snap and not self.catMemory and self.catCache and self.catCache.b then
+    self.catMemory = ns.Categories:CaptureMemory(self.catCache.b, true)
+  end
   -- A row that was cold (built in combat, when the cell factory refuses) has nothing to show, and the
   -- open is its first chance to build out of combat. A row that exists and did not change needs nothing.
   if (ns.Recent and ns.Recent.cold) or (ns.Fav and ns.Fav.cold) then
@@ -2671,12 +2879,15 @@ end
 -- Does the piece on the cursor already live in one of these bags? A drop on the window body of an item
 -- that came out of the same bags is a "missed the cell" and should go back to its own slot untouched,
 -- not relocate; a piece held from anywhere else (a worn slot, the bank, the warband bank) is placed
--- into a free slot instead. Read-only, nil-safe for a spell or money on the cursor.
+-- into a free slot instead. The reagent bag keeps its pieces in the grouped view as well, so it counts
+-- as one of ours: a re-file there must not pull the piece out into a plain bag. Read-only, nil-safe
+-- for a spell or money on the cursor.
 function Bags:CursorInBags()
   if not (C_Cursor and C_Cursor.GetCursorItem) then return false end
   local loc = C_Cursor.GetCursorItem()
   if not (loc and loc.IsBagAndSlot and loc:IsBagAndSlot()) then return false end
   local bag = loc:GetBagAndSlot()
+  if ns.reagentBag and bag == ns.reagentBag then return true end
   for _, b in ipairs(ns.playerBags) do if b == bag then return true end end
   return false
 end
@@ -2734,23 +2945,65 @@ end
 -- the exact (bag,slot) and to light the cell mid drag. A cursor-vs-rect hit test, not IsMouseOver: the holder
 -- is a plain non-mouse frame under the zone, where that method is unreliable, while the rect check answers
 -- the same for any frame. Returns bag, slot, button so the caller can light the cell without re-walking.
+local function cursorRect(f)
+  if f.GetRect then
+    local l, btm, w, h = f:GetRect()
+    if l and w then return l, l + w, btm + h, btm end
+  end
+  return f:GetLeft(), f:GetRight(), f:GetTop(), f:GetBottom()
+end
+
 function Bags:CellUnderCursor()
   if not self.byKey then return nil end
   local cx, cy = GetCursorPosition()
   if not cx then return nil end
+  -- The hover tip, the drop zones and the click all ask on the same frame: the same cursor position
+  -- over the same laid-out grid answers from the last walk. cuSeq moves with every layout and every
+  -- cell parked, so a moved or hidden cell is walked again.
+  local now = GetTime()
+  local seq = self.cuSeq or 0
+  local ck = self.cuCache
+  if ck and ck.t == now and ck.x == cx and ck.y == cy and ck.s == seq then
+    return ck.bag, ck.slot, ck.cell
+  end
+  -- Every cell sits inside the window's content, so a cursor outside the window's own rectangle
+  -- cannot be over one: reject it with one frame rect instead of walking the whole pool every tick.
+  local f = self.frame
+  local fs
+  if f and f.IsShown and f:IsShown() and f.GetEffectiveScale
+     and (f.GetRect or (f.GetLeft and f.GetRight and f.GetTop and f.GetBottom)) then
+    local s = f:GetEffectiveScale()
+    local l, r, t, btm = cursorRect(f)
+    if s and s > 0 and l and r and t and btm then
+      fs = s
+      local px, py = cx / s, cy / s
+      if px < l or px > r or py < btm or py > t then
+        self.cuCache = { t = now, x = cx, y = cy, s = seq }
+        return nil
+      end
+    end
+  end
+  -- All cells ride the window's scale, so the cursor is converted once per walk.
+  local px, py
+  if fs then px, py = cx / fs, cy / fs end
   for _, b in pairs(self.byKey) do
     local h = b.holder
     if h and h:IsShown() and b.wpeBag and b.wpeSlot then
-      local s = h:GetEffectiveScale()
-      local l, r, t, btm = h:GetLeft(), h:GetRight(), h:GetTop(), h:GetBottom()
-      if s and s > 0 and l then
-        local px, py = cx / s, cy / s
-        if px >= l and px <= r and py >= btm and py <= t then
+      local l, r, t, btm = cursorRect(h)
+      local x, y = px, py
+      if not x then
+        local s = h:GetEffectiveScale()
+        if not (s and s > 0) then s = nil else x, y = cx / s, cy / s end
+      end
+      if x and l then
+        if x >= l and x <= r and y >= btm and y <= t then
+          self.cuCache = { t = now, x = cx, y = cy, s = seq, bag = b.wpeBag, slot = b.wpeSlot, cell = b }
           return b.wpeBag, b.wpeSlot, b
         end
       end
     end
   end
+  self.cuCache = { t = now, x = cx, y = cy, s = seq }
   return nil
 end
 
@@ -2776,6 +3029,10 @@ function Bags:ZoneUnderCursor()
 end
 
 function Bags:RefreshHoverTip()
+  -- Walking the pool for the cell under the cursor reads every shown cell's screen rectangle: a layout
+  -- that has just moved cells calls this on every bag event, and with the pointer nowhere near the window
+  -- that walk can only answer nothing. The frame's own mouse-over check is one call.
+  if self.frame and self.frame.IsMouseOver and not self.frame:IsMouseOver() then return end
   local _, _, b = self:CellUnderCursor()
   ns.RefreshCellTip(self.frame, b)
 end
@@ -2809,13 +3066,14 @@ function Bags:TrackDropHighlight()
 end
 
 -- Set the held item down when a drop lands on the window body instead of a cell. A piece from these bags
--- (a missed cell) goes back to its own slot on ClearCursor; a piece from elsewhere (worn, bank, warband)
+-- is set down in a named empty slot, the way a body drop reads; a piece from elsewhere (worn, bank, warband)
 -- is stowed into a free slot via StowFromCursor, the same PutItemInBag/PutItemInBackpack the game's own
 -- bag buttons use, so it is taint free. No-op on an empty cursor.
 --
 -- targetId (grouped view): the section dropped on. With drag-to-pin armed it pins the piece there
--- (Cats:PinItem; a drop on the rule-home section unfiles). toEmpty: the Empty section, placed into a
--- named empty slot so a split stays its own stack. Occupied cell under the cursor (no pin, not Empty):
+-- (Cats:PinItem; a drop on the rule-home section unfiles), and a piece already in these bags is not
+-- stowed: it keeps its slot. toEmpty: the Empty section, placed into a named empty slot so a split
+-- stays its own stack. Occupied cell under the cursor (no pin, not Empty):
 -- forwarded to that (bag,slot) so the game merges or swaps, since the zone would otherwise eat the drop.
 function Bags:DropToBackground(targetId, toEmpty)
   local ctype, cid = GetCursorInfo()
@@ -2836,10 +3094,14 @@ function Bags:DropToBackground(targetId, toEmpty)
       return
     end
   end
-  if self:CursorInBags() then
-    -- A split off the cursor came from these bags: drop on Empty lands it in a named empty slot so it
-    -- stays its own stack, and so does a drop anywhere else on the window body -- clearing the cursor
-    -- would hand it back to its own slot and merge it away. A wholly lifted stack still goes home.
+  local inBags = self:CursorInBags()
+  if pin and inBags then
+    -- Pinning is the whole gesture for a piece already in these bags: ClearCursor returns it to its own
+    -- slot and PinItem only rewrites the filing. Stowing it, as a plain body drop does, would move it to
+    -- a free slot, and a re-file must leave the slot alone.
+  elseif inBags then
+    -- A piece from these bags dropped on the window body is set down in a named empty slot: that is what
+    -- a body drop means (Empty included), and a split stays its own stack instead of merging away.
     if toEmpty or self:CursorIsSplit() then self:StowToEmptySlot() end
   else
     -- A piece from outside (worn, bank, warband) is stowed into a free slot. Onto Empty, place it in a
@@ -3233,6 +3495,7 @@ function Bags:ParkAsHole(b)
   b.link = nil
   b.holder:Hide()
   b:Hide()
+  self.cuSeq = (self.cuSeq or 0) + 1
 end
 
 -- One watcher flips the zones the moment the cursor picks up or sets down an item, so the highlight
@@ -3298,8 +3561,20 @@ function Bags:BucketCats()
   -- Held on every live pass, a take-items window or not: nothing the grouped view draws for itself may
   -- reflow while the window is up.
   local hold = live
+  -- Per-container bucket cache: a bag whose slots still hold what its last pass filed replays that pass's
+  -- entries, so a deposit or a sale files only the bag it touched rather than every bag and the reagent
+  -- bag. Kept across the window closing, the content signature still catching a bag that changed unlit;
+  -- dropped with the sort, the one move that rewrites every bag at once.
+  local cache
+  if live then
+    cache = self.catBucketCache
+    if not cache then cache = {}; self.catBucketCache = cache end
+  end
   local buckets, used, total = Cats:Buckets(self,
-    live and (self.catMemory or Cats.EMPTY_MEMORY) or nil)
+    live and (self.catMemory or Cats.EMPTY_MEMORY) or nil, cache, self.passDirty)
+  -- The slots whose contents changed in this pass, per bag: the placer skips the full paint for a cell on
+  -- an unchanged slot of a bag the event named (see place).
+  self.passSlots = live and cache and cache.changed or nil
   if live then
     self.catMemory = Cats:CaptureMemory(buckets, hold)
   else
@@ -3533,9 +3808,12 @@ function Bags:LayoutCats(place, park, size, gap, step, cols, light)
       -- Placed whether or not it is shown, so each heading in the pool carries one set of points. A divider
       -- always draws its line, since the line is the whole of its heading; only the first group heading
       -- skips it, having nothing above it to seam itself off from.
-      line:ClearAllPoints()
-      ns.SnapPoint(line, "TOPLEFT", self.content, "TOPLEFT", 0, -top)
-      ns.SnapPoint(line, "TOPRIGHT", self.content, "TOPRIGHT", 0, -top)
+      if line.wpeY ~= -top then
+        line:ClearAllPoints()
+        ns.SnapPoint(line, "TOPLEFT", self.content, "TOPLEFT", 0, -top)
+        ns.SnapPoint(line, "TOPRIGHT", self.content, "TOPRIGHT", 0, -top)
+        line.wpeY = -top
+      end
       local seamed = (k > 1) or (not isHead)
       line:SetShown(seamed)
       if seamed then textY = top + 1 + d.labelGap end
@@ -3566,8 +3844,11 @@ function Bags:LayoutCats(place, park, size, gap, step, cols, light)
           glabel.wpeX, glabel.wpeY = labelX, -textY
         end
         glabel:Show()
-        gcaret:ClearAllPoints()
-        ns.SnapPoint(gcaret, "RIGHT", glabel, "LEFT", -4, 0)
+        if gcaret.wpeGX ~= labelX or gcaret.wpeGY ~= -textY then
+          gcaret:ClearAllPoints()
+          ns.SnapPoint(gcaret, "RIGHT", glabel, "LEFT", -4, 0)
+          gcaret.wpeGX, gcaret.wpeGY = labelX, -textY
+        end
         gcaret:SetDir(open and "down" or "right")
         gcaret:SetTint("dim")
         gcaret:Show()
@@ -3581,12 +3862,16 @@ function Bags:LayoutCats(place, park, size, gap, step, cols, light)
       end
       local ghead = self:CatGroupHead(gi)
       ghead.wpeEntry, ghead.wpeCaret, ghead.wpeLabel = band.key, gcaret, glabel
-      ghead:ClearAllPoints()
       -- The fold handle hugs the caret and the name only: the strip-wide button ate drops meant for
       -- the cells and folded the band on any misclick along the row.
       local gw = (isHead and glabel:GetStringWidth()) or 0
-      ns.SnapPoint(ghead, "TOPLEFT", self.content, "TOPLEFT", labelX - 13, -top)
-      ns.SnapPoint(ghead, "BOTTOMRIGHT", self.content, "TOPLEFT", labelX + gw, -(top + headH))
+      local gx, gy, gr, gb = labelX - 13, -top, labelX + gw, -(top + headH)
+      if ghead.wpeGX ~= gx or ghead.wpeGY ~= gy or ghead.wpeGR ~= gr or ghead.wpeGB ~= gb then
+        ghead:ClearAllPoints()
+        ns.SnapPoint(ghead, "TOPLEFT", self.content, "TOPLEFT", gx, gy)
+        ns.SnapPoint(ghead, "BOTTOMRIGHT", self.content, "TOPLEFT", gr, gb)
+        ghead.wpeGX, ghead.wpeGY, ghead.wpeGR, ghead.wpeGB = gx, gy, gr, gb
+      end
       ghead:SetShown(isHead)
     end
     -- A folded band keeps its heading but draws no sections: an empty range is the same thing as
@@ -3658,9 +3943,16 @@ function Bags:LayoutCats(place, park, size, gap, step, cols, light)
     -- The section's own slots, for a right-click transfer to an open window. Empty owns none, so a
     -- right click there does nothing.
     head.wpeSlots = (not isEmpty) and b.slots or nil
-    head:ClearAllPoints()
-    ns.SnapPoint(head, "TOPLEFT", self.content, "TOPLEFT", sx, -sy)
-    head:SetSize(math.max(1, sw), capH)
+    local hw = math.max(1, sw)
+    if head.wpeSX ~= sx or head.wpeSY ~= -sy then
+      head:ClearAllPoints()
+      ns.SnapPoint(head, "TOPLEFT", self.content, "TOPLEFT", sx, -sy)
+      head.wpeSX, head.wpeSY = sx, -sy
+    end
+    if head.wpeSW ~= hw or head.wpeSH ~= capH then
+      head:SetSize(hw, capH)
+      head.wpeSW, head.wpeSH = hw, capH
+    end
     head:Show()
     local secH
     if isEmpty then
@@ -3669,14 +3961,28 @@ function Bags:LayoutCats(place, park, size, gap, step, cols, light)
       -- totals the free room; these say where it is, in the grid's own cell shape. They live inside secH so
       -- the Empty drop zone covers them, and a release here is the unfile.
       local cellsTop = sy + capH
+      local style = self.styleGen or 0
       for k, sample in ipairs(emptySamples) do
         local t = self:EmptyTile(k)
-        ns.SnapSize(t, size, size)
-        t.count:SetText(tostring(sample.count))
-        self:EmptyTileBorder(t, sample.kind)
-        self:FitEmptyCount(t, size)
-        t:ClearAllPoints()
-        ns.SnapPoint(t, "TOPLEFT", self.content, "TOPLEFT", sx + (k - 1) * step, -cellsTop)
+        if t.wpeSize ~= size then ns.SnapSize(t, size, size); t.wpeSize = size end
+        if t.wpeCount ~= sample.count then
+          t.count:SetText(tostring(sample.count))
+          t.wpeCount = sample.count
+        end
+        if not t.wpePainted or t.wpeKind ~= sample.kind or t.wpeStyle ~= style then
+          self:EmptyTileBorder(t, sample.kind)
+          t.wpeKind, t.wpeStyle, t.wpePainted = sample.kind, style, true
+        end
+        if not t.wpeFit or t.wpeFitSize ~= size or t.wpeFitStyle ~= style then
+          self:FitEmptyCount(t, size)
+          t.wpeFitSize, t.wpeFitStyle, t.wpeFit = size, style, true
+        end
+        local tx, ty = sx + (k - 1) * step, -cellsTop
+        if t.wpeX ~= tx or t.wpeY ~= ty then
+          t:ClearAllPoints()
+          ns.SnapPoint(t, "TOPLEFT", self.content, "TOPLEFT", tx, ty)
+          t.wpeX, t.wpeY = tx, ty
+        end
         t:Show()
       end
       shownTiles = emptyTiles
@@ -3692,9 +3998,12 @@ function Bags:LayoutCats(place, park, size, gap, step, cols, light)
           -- does not reflow under the cursor.
           holes = holes + 1
           local t = self:CatHole(holes)
-          ns.SnapSize(t, size, size)
-          t:ClearAllPoints()
-          ns.SnapPoint(t, "TOPLEFT", self.content, "TOPLEFT", cx, cy)
+          if t.wpeSize ~= size then ns.SnapSize(t, size, size); t.wpeSize = size end
+          if t.wpeX ~= cx or t.wpeY ~= cy then
+            t:ClearAllPoints()
+            ns.SnapPoint(t, "TOPLEFT", self.content, "TOPLEFT", cx, cy)
+            t.wpeX, t.wpeY = cx, cy
+          end
           t:Show()
           -- The hole takes its turn in the cell pool here as well, or every cell behind it is handed a
           -- different widget than it held last pass, and every one of those reads as a moved piece and
@@ -3724,10 +4033,20 @@ function Bags:LayoutCats(place, park, size, gap, step, cols, light)
     zone.wpeActive = true
     zone.wpeId = (not isEmpty) and id or nil
     zone.wpeEmpty = isEmpty and true or nil
-    if zone.hint then zone.hint:SetText(ns.Upper(name or "")) end
-    zone:ClearAllPoints()
-    ns.SnapPoint(zone, "TOPLEFT", self.content, "TOPLEFT", sx, -sy)
-    zone:SetSize(math.max(1, sw), math.max(capH, secH))
+    if zone.hint and zone.wpeHint ~= name then
+      zone.wpeHint = name
+      zone.hint:SetText(ns.Upper(name or ""))
+    end
+    local zw, zh = math.max(1, sw), math.max(capH, secH)
+    if zone.wpeSX ~= sx or zone.wpeSY ~= -sy then
+      zone:ClearAllPoints()
+      ns.SnapPoint(zone, "TOPLEFT", self.content, "TOPLEFT", sx, -sy)
+      zone.wpeSX, zone.wpeSY = sx, -sy
+    end
+    if zone.wpeSW ~= zw or zone.wpeSH ~= zh then
+      zone:SetSize(zw, zh)
+      zone.wpeSW, zone.wpeSH = zw, zh
+    end
     zone:Hide()
     shelfX = sx + sw
     shelfH = math.max(shelfH, secH)
@@ -3826,17 +4145,28 @@ function Bags:CurrencyPlace(size, gap, gridH, light)
   -- grid is scrolled, so both the seam and the plate are measured from the viewport the grid scrolls in.
   local ref = (self.frame and self.frame.wpeScroll) or self.content
   local line = self:CurrencyLine()
-  line:ClearAllPoints()
-  ns.SnapPoint(line, "TOPLEFT", ref, "TOPLEFT", 0, -(gridH + CUR_MID))
-  ns.SnapPoint(line, "TOPRIGHT", ref, "TOPRIGHT", 0, -(gridH + CUR_MID))
+  local lineY = -(gridH + CUR_MID)
+  if line.wpeY ~= lineY then
+    line:ClearAllPoints()
+    ns.SnapPoint(line, "TOPLEFT", ref, "TOPLEFT", 0, lineY)
+    ns.SnapPoint(line, "TOPRIGHT", ref, "TOPRIGHT", 0, lineY)
+    line.wpeY = lineY
+  end
   line:Show()
   -- The hover plate takes the seam and the whole wrapped row, from the window's left edge to its right:
   -- the bare pixels beside the cells belong to the band, and a second line grows the strip with the row.
   local hover = self:CurrencyHover()
-  hover:ClearAllPoints()
-  ns.SnapPoint(hover, "TOPLEFT", ref, "TOPLEFT", -PAD, -gridH)
-  ns.SnapPoint(hover, "TOPRIGHT", ref, "TOPRIGHT", PAD, -gridH)
-  hover:SetHeight(CUR_SEAM + (self.curH or 0))
+  if hover.wpeX ~= -PAD or hover.wpeY ~= -gridH then
+    hover:ClearAllPoints()
+    ns.SnapPoint(hover, "TOPLEFT", ref, "TOPLEFT", -PAD, -gridH)
+    ns.SnapPoint(hover, "TOPRIGHT", ref, "TOPRIGHT", PAD, -gridH)
+    hover.wpeX, hover.wpeY = -PAD, -gridH
+  end
+  local hoverH = CUR_SEAM + (self.curH or 0)
+  if hover.wpeH ~= hoverH then
+    hover:SetHeight(hoverH)
+    hover.wpeH = hoverH
+  end
   hover:Show()
   ns.Cur.hover = hover
   ns.Cur:Place(self.frame, PAD, self:TopOffset() + gridH + CUR_SEAM, size, gap, light)
@@ -4370,11 +4700,16 @@ function Bags:RefreshSellCoin(force)
   local V = ns.Vendor
   local open = (V and V.IsOpen and V:IsOpen()) and true or false
   local numb = (open and GetMerchantNumItems and tonumber(GetMerchantNumItems())) or 0
+  if force and V and V.ForgetScan then V:ForgetScan() end
   if force or self.sellGen ~= Bags.bagGen or self.sellOpen ~= open or self.sellNumb ~= numb then
     local ready = false
-    if open and V.CanBuy and V.Scan and V:CanBuy() then
-      local list = V:Scan()
-      ready = list and #list > 0 or false
+    if open and V.CanBuy and V:CanBuy() then
+      if V.HasSellable then
+        ready = V:HasSellable() and true or false
+      elseif V.Scan then
+        local list = V:Scan()
+        ready = list and #list > 0 or false
+      end
     end
     self.sellGen, self.sellOpen, self.sellNumb = Bags.bagGen, open, numb
     b.wpeSellReady = ready
@@ -5947,10 +6282,24 @@ function ns.MetaWarbound(m)
   return m.wb
 end
 
+-- The expansion an id belongs to is a fact about the item, not about the slot or the pass, so the
+-- answer is kept per id: the grouped pass builds a fresh meta for every occupied slot, and asking the
+-- client for the same id once per slot was a read the cache below could not spare. Only a real answer
+-- is kept -- nil means the item data has not landed yet and must be asked again.
+local expMeta, expMetaN = {}, 0
+local META_CACHE_MAX = 1024
 function ns.MetaExp(m)
   if m.exp == nil then
-    local e = m.id and (select(15, C_Item.GetItemInfo(m.id)))
-    if e == nil then return nil end
+    local id = m.id
+    if not id then return nil end
+    local e = expMeta[id]
+    if e == nil then
+      e = select(15, C_Item.GetItemInfo(id))
+      if e == nil then return nil end
+      if expMetaN >= META_CACHE_MAX then expMeta = {}; expMetaN = 0 end
+      expMeta[id] = e
+      expMetaN = expMetaN + 1
+    end
     m.exp = e
   end
   return m.exp
@@ -5966,12 +6315,24 @@ function ns.MetaBoA(m)
 end
 
 -- A toy is not a class of its own, so it is asked of the toybox. GetToyInfo answers for a toy the
--- player has never collected too, which is what a bag rule needs. The client caches the call, so a
--- per-slot ask on relayout is cheap; the boolean is still parked on the scratch meta for the pass.
+-- player has never collected too, which is what a bag rule needs. The boolean is kept per id, bounded:
+-- the grouped pass rebuilds the scratch meta per slot and the same toy stack would ask again for each.
+-- A meta with no id, or a client without a toybox, still answers false without touching the cache.
+local toyMeta, toyMetaN = {}, 0
 function ns.MetaToy(m)
   if m.toy == nil then
-    local info = m.id and C_ToyBox and C_ToyBox.GetToyInfo and C_ToyBox.GetToyInfo(m.id)
-    m.toy = (info ~= nil) and true or false
+    local id = m.id
+    local t = id and toyMeta[id]
+    if t == nil then
+      local info = id and C_ToyBox and C_ToyBox.GetToyInfo and C_ToyBox.GetToyInfo(id)
+      t = (info ~= nil) and true or false
+      if id and C_ToyBox and C_ToyBox.GetToyInfo then
+        if toyMetaN >= META_CACHE_MAX then toyMeta = {}; toyMetaN = 0 end
+        toyMeta[id] = t
+        toyMetaN = toyMetaN + 1
+      end
+    end
+    m.toy = t
   end
   return m.toy
 end
@@ -6256,6 +6617,35 @@ function Bags:ApplyToButton(b, filters, ownFilters)
   ns.ApplySearchToButton(b, filters, b.wpeBlocked)
 end
 
+-- A burst of bag changes settles over adjacent frames: a craft spends its reagents and adds its
+-- product in two beats, and a full grouped pass per settling event reflowed the sections twice and
+-- made the rings on the cells jump. The touched cells repaint at once; the reflow waits for the
+-- burst to go quiet and runs once.
+local CAT_SETTLE = 0.1
+-- After a cast the bag can change in more beats, the reagents leaving and the product landing a beat
+-- later. The window holds the reflow for the last of them, with a cap so a run of casts still lays
+-- out between them; the touched cells are repainted as each beat lands either way.
+local CAT_CAST_SETTLE = 1.0
+local CAT_CAST_HOLD = 1.5
+-- Does a piece with this link still sit in the player's bags? A slot that emptied while its piece is only
+-- elsewhere in the bags is a move (the grouped order gives the piece its cell back through the next pass),
+-- not a removal; only a piece that left the bags altogether is crossed out on the spot.
+local function linkInBags(link)
+  if not link then return false end
+  local infoAt = ns.ContainerInfo or C_Container.GetContainerItemInfo
+  local function scan(bag)
+    local num = C_Container.GetContainerNumSlots(bag) or 0
+    for slot = 1, num do
+      local info = infoAt(bag, slot)
+      if info and ((info.hyperlink or info.iconFileID) == link) then return true end
+    end
+    return false
+  end
+  for _, bag in ipairs(ns.playerBags or {}) do
+    if scan(bag) then return true end
+  end
+  return (ns.reagentBag and scan(ns.reagentBag)) or false
+end
 function Bags:UpdateDirty(force)
   -- While the window is shut nothing can be drawn, but the bags still changed: the dirty set is kept for
   -- the next open (Bags:Resume), which is what lets that open skip the full pass. Dropping it here would
@@ -6272,46 +6662,153 @@ function Bags:UpdateDirty(force)
     self:Layout(true)
     return
   end
-  -- Cat mode rebuilds the whole pass because a changed slot can leave its section, and
-  -- Layout(true) captures the bags itself, so the incremental capture here would be thrown
-  -- away a line later. Skip it and let the full pass do the one capture. The anti-jump while a
-  -- take-items window is open lives in LayoutCats (slot memory + holes), not here.
+  -- Cat mode rebuilds the whole reflow because a changed slot can leave its section, so the full
+  -- pass below is what files it again. The snapshot is not read from every bag again: the bags
+  -- that moved are captured from the dirty set first, and the pass itself then draws without a
+  -- capture of its own. The anti-jump while a take-items window is open lives in LayoutCats (slot
+  -- memory + holes), not here.
   if self:CatMode() then
+    local laid
     if next(self.dirty) or force then
       local quiet = not force and ns.Categories and ns.Categories.MoveQuiet
                     and ns.Categories:MoveQuiet()
       local now = GetTime()
       local gap = (ns.Categories.PassGap and ns.Categories:PassGap()) or 0.25
-      if (not quiet) or (now - (self.viewT or 0)) >= gap then
+      if force or (quiet and (now - (self.viewT or 0)) >= gap) then
         -- Full pass: re-buckets the sections, draws the holes, repaints the locks. Spaced out
         -- mid-run, forced at its end. It is a cheap pass now: the placer leaves a cell whose
         -- slot and recipe did not move alone, so only the cells that changed are actually drawn.
         self.viewT = now
-        self.dirty = {}; self:Layout(true)
+        local dirty = self.dirty
+        self.dirty = {}
+        self.catSettleAt, self.catBurstAt = nil, nil
+        self.catSettleGen = (self.catSettleGen or 0) + 1
+        -- Only the bags this pass heard about are read into the snapshot; a pass forced with
+        -- nothing dirty (or one on a snapshot view) still takes the full capture it always took.
+        local captured = (not self.snap) and next(dirty) and true or nil
+        if captured then
+          ns.Vault:Capture("bags", dirty)
+          local prevDirty = self.passDirty
+          self.passDirty = dirty
+          self:Layout(false)
+          self.passDirty = prevDirty
+          laid = true
+        else
+          self:Layout(true)
+          laid = true
+        end
       else
         -- Between spaced passes: repaint the touched cells where they stand, so a piece that
         -- landed between two passes shows at once and the sections catch up on the next one.
+        local infoAt = ns.ContainerInfo or C_Container.GetContainerItemInfo
         for bag in pairs(self.dirty) do
           local num = C_Container.GetContainerNumSlots(bag) or 0
           for slot = 1, num do
             local b = self.byKey and self.byKey[bag * 1000 + slot]
             if b then
-              -- This branch is the grouped view's alone (the grid has its own arm below), and there a slot
-              -- that empties is a hole in waiting: it is crossed out on this very repaint, at the place the
-              -- piece left, instead of standing empty until the next pass reflows the section.
-              local _, painted = ns.UpdateItemButton(b)
-              if painted then
-                if C_Container.GetContainerItemInfo(b.wpeBagID, b:GetID()) then self:ApplyToButton(b)
-                else self:ParkAsHole(b) end
+              -- A slot still holding what its cell was painted from has nothing to show. Read it once (the
+              -- same read the paint would make, and the one it then takes from the pass cache) and leave the
+              -- cell alone while link, count and the two flags all stand: a craft touches a few slots, and
+              -- sending the rest of the bag through the full paint was most of the frame it landed in.
+              -- Quest marks are not weighed here: they have their own refresh on the quest events.
+              local info = infoAt(bag, slot)
+              local link = info and (info.hyperlink or info.iconFileID) or false
+              local count = info and info.stackCount or 0
+              -- The count the paint will compare: a folded cell shows the summed count it was handed,
+              -- not its own slot's stack, so a stack of one under a folded count of many is not a
+              -- change. A whole-inventory total is summed across the bags and cannot be told from the
+              -- stack here, so a cell wearing one still takes the paint.
+              local total = false
+              if b.wpeForce or b.wpeTotal then
+                local one = info and ns.GearItem(info.itemID)
+                if b.wpeForce and not one then
+                  count = b.wpeForce
+                elseif b.wpeTotal and not one then
+                  total = true
+                end
+              end
+              local bound = info and info.isBound and true or false
+              local locked = (info and info.isLocked) and true or false
+              -- A grouped cell stands for the piece the slot memory put in it, not for whatever slot it was
+              -- bound to: a slot whose picture now reads a different piece is a swap or a move, which the
+              -- next full pass reconciles back onto the memory's order. Painting the new piece into this
+              -- cell first made the two cells flash each other's places and snap back a beat later, so a
+              -- cell painted from another piece waits for the pass; the same piece still repaints at once
+              -- (a count or a flag moved) and an emptied slot is crossed out below.
+              local foreign = b.link and link and not total and link ~= b.link
+              if not foreign and (total or link ~= b.link or count ~= b.wpeCount
+                 or bound ~= b.wpeBound or locked ~= b.wpeItemLocked) then
+                -- This branch is the grouped view's alone (the grid has its own arm below), and there a slot
+                -- that empties is a hole in waiting: it is crossed out on this very repaint, at the place the
+                -- piece left, instead of standing empty until the next pass reflows the section.
+                -- The piece moved to another bag slot: its cell is not empty and not a hole, the next pass
+                -- gives the piece its place back, so leaving the cell alone is the only picture that does
+                -- not flash a bare slot or a cross for a beat before the pass lands.
+                local moved = not infoAt(b.wpeBagID, b:GetID()) and b.link and linkInBags(b.link)
+                if not moved then
+                  local _, painted = ns.UpdateItemButton(b)
+                  if painted then
+                    if infoAt(b.wpeBagID, b:GetID()) then self:ApplyToButton(b)
+                    else self:ParkAsHole(b) end
+                  end
+                end
               end
             end
           end
         end
-        self.dirty = {}
-  self:ArmTransfer()
-end
+        if quiet then
+          self.dirty = {}
+          self:ArmTransfer()
+        else
+          -- A burst of settling events is shown cell by cell above; the reflow waits for it to go
+          -- quiet so one full pass follows the whole burst instead of one per event. The dirty set
+          -- stays for that pass, so a window shut before it still opens on a full one.
+          local cast = self.castDoneAt and (now - self.castDoneAt) < CAT_CAST_HOLD
+          local deadline
+          if cast then
+            -- The beats a cast sends are far enough apart that the ordinary wait passes between
+            -- them: hold for the last one, up to the cap from the first.
+            local burstAt = self.catBurstAt
+            if not (self.catSettleAt and self.catSettleAt > now) or not burstAt then
+              burstAt = now
+              self.catBurstAt = now
+            end
+            deadline = math.min(now + CAT_CAST_SETTLE, burstAt + CAT_CAST_HOLD)
+            if deadline < now then deadline = now end
+          else
+            self.catBurstAt = nil
+            deadline = now + CAT_SETTLE
+          end
+          self.catSettleAt = deadline
+          self.catSettleGen = (self.catSettleGen or 0) + 1
+          local gen = self.catSettleGen
+          C_Timer.After(deadline - now, function()
+            if self.catSettleGen ~= gen then return end
+            self.catSettleAt, self.catBurstAt, self.castDoneAt = nil, nil, nil
+            if not (self.frame and self.frame:IsShown()) then return end
+            if not self:CatMode() then return end
+            if ns.Categories and ns.Categories.MoveQuiet and ns.Categories:MoveQuiet() then return end
+            if not next(self.dirty) then return end
+            self.viewT = GetTime()
+            local dirty = self.dirty
+            self.dirty = {}
+            local captured = (not self.snap) and next(dirty) and true or nil
+            if captured then
+              ns.Vault:Capture("bags", dirty)
+              local prevDirty = self.passDirty
+              self.passDirty = dirty
+              self:Layout(false)
+              self.passDirty = prevDirty
+            else
+              self:Layout(true)
+            end
+          end)
+        end
+      end
     end
-    self:RefreshHoverTip()
+    -- A full pass already refreshed the tip at its own tail; a repaint or a call with nothing
+    -- to lay out asks for it here.
+    if not laid then self:RefreshHoverTip() end
     return
   end
   if next(self.dirty) then ns.Vault:Capture("bags", self.dirty) end
@@ -6363,11 +6860,12 @@ function Bags:SortBags()
   -- to be, and once the player has asked for the order to change that place means nothing. Left standing,
   -- the crosshair sat over a slot the sort had already refilled and came back on every pass, because the
   -- anti-jump memory is what reproduces it. The same drop the window makes when it leaves the grouped view.
-  if self.catMemory or self.catHold or self.catHoleLive or self.tHoleLive then
+  if self.catMemory or self.catHold or self.catHoleLive or self.tHoleLive or self.catBucketCache then
     self:HideCatHoles(0)
     self:HideTouchHoles()
     self.catMemory, self.catHold, self.catPlanSig = nil, nil, nil
     self.catHoleLive, self.tHoleLive = nil, nil
+    self.catBucketCache = nil
   end
   -- A sort counts as touching every piece: it clears the new-item flags (so the glow drops, as a manual
   -- move would) and the parked set, so the pump leaves the sorted grid alone. sorting stays true through

@@ -372,48 +372,61 @@ end
 function ns.MarkNewItem(b, bagID, slot, quality)
   local nt, bp = b.NewItemTexture, b.BattlepayItemTexture
   if not (nt or bp) then return end
+  local state, atlas = "none", nil
+  if not b.wpeNoNew and C_NewItems and C_NewItems.IsNewItem and C_NewItems.IsNewItem(bagID, slot) then
+    if C_Container.IsBattlePayItem and C_Container.IsBattlePayItem(bagID, slot) then
+      state = "bp"
+    elseif nt and ns.Bags.newItemGlow then
+      state = "glow"
+      -- The quality only colours the glow, and most cells are not new: the caller can hand nil and the
+      -- slot is read here for the rare cell that is, so a pass over a full window pays no container read
+      -- for the glow to stay off.
+      if quality == nil then
+        local info = C_Container and C_Container.GetContainerItemInfo
+                     and C_Container.GetContainerItemInfo(bagID, slot)
+        quality = info and info.quality
+      end
+      atlas = (ColorManager and ColorManager.GetAtlasDataForNewItemQuality
+               and ColorManager.GetAtlasDataForNewItemQuality(quality))
+              or (NEW_ITEM_ATLAS_BY_QUALITY and quality and NEW_ITEM_ATLAS_BY_QUALITY[quality])
+              or "bags-glow-white"
+    end
+  end
+  -- The glow is the one badge that moves without a paint. When the state is the same one the cell
+  -- already wears, the search record stays valid as well: most cells in a new-item pass are unchanged,
+  -- and dropping their record for every sync made the next search pass redraw them for nothing.
+  if b.wpeNewState == state and (state ~= "glow" or b.wpeNewAtlas == atlas) then return end
+  b.wpeNewState, b.wpeNewAtlas = state, atlas
   -- The new-item glow is the one badge that can turn on or off without a paint (SyncNewItem), and the
   -- search pass reaches for it by name. Dropping the record here makes the next pass dress the cell again
   -- instead of trusting a picture this glow has just moved under. What was PAINTED goes with it, or the
   -- next pass would read the old picture as still standing (see ApplySearchToButton): this is one of the
   -- two edges after which a texture on the cell can move.
   b.wpeSearchSet, b.wpeSearchPainted = nil, nil
-  if b.wpeNoNew then
+  if state == "none" then
     if nt then nt:Hide() end
     if bp then bp:Hide() end
-    return
-  end
-  local isNew = C_NewItems and C_NewItems.IsNewItem and C_NewItems.IsNewItem(bagID, slot)
-  if not isNew then
+  elseif state == "bp" then
     if nt then nt:Hide() end
+    if bp then
+      fitToIcon(bp, iconOf(b))
+      bp:SetAlpha((b.searchMiss or b.bagMiss) and ns.BADGE_DIM or 1)
+      bp:Show()
+    end
+  else
     if bp then bp:Hide() end
-    return
+    nt:SetAtlas(atlas)
+    fitToIcon(nt, iconOf(b))
+    nt:SetAlpha((b.searchMiss or b.bagMiss) and ns.BADGE_DIM or 1)
+    nt:Show()
   end
-  local store = C_Container.IsBattlePayItem and C_Container.IsBattlePayItem(bagID, slot)
-  if store then
-    if nt then nt:Hide() end
-    if bp then fitToIcon(bp, iconOf(b)); bp:SetAlpha((b.searchMiss or b.bagMiss) and ns.BADGE_DIM or 1); bp:Show() end
-    return
-  end
-  if bp then bp:Hide() end
-  if not (nt and ns.Bags.newItemGlow) then
-    if nt then nt:Hide() end
-    return
-  end
-  local atlas = ColorManager and ColorManager.GetAtlasDataForNewItemQuality
-                and ColorManager.GetAtlasDataForNewItemQuality(quality)
-             or (NEW_ITEM_ATLAS_BY_QUALITY and quality and NEW_ITEM_ATLAS_BY_QUALITY[quality])
-  nt:SetAtlas(atlas or "bags-glow-white")
-  fitToIcon(nt, iconOf(b))
-  nt:SetAlpha((b.searchMiss or b.bagMiss) and ns.BADGE_DIM or 1)
-  nt:Show()
 end
 
 function ns.SyncNewItem(b)
   if not b.wpeBagID then return end
-  local slot = b:GetID()
-  local info = C_Container.GetContainerItemInfo(b.wpeBagID, slot)
-  ns.MarkNewItem(b, b.wpeBagID, slot, info and info.quality)
+  -- MarkNewItem asks the new-item flag first and reads the slot's quality only for a cell that really
+  -- is new, so a pass over unchanged cells no longer pays one GetContainerItemInfo each.
+  ns.MarkNewItem(b, b.wpeBagID, b:GetID())
 end
 
 -- Where the marker in Items > Markers decides a rank: armor, weapons, and the profession equipment. Everything
@@ -1695,8 +1708,7 @@ end
 -- while a wand fires was hiding a real answer. The question is about the item, not the slot, so the
 -- answer is kept by item id; the cooldown call itself is skipped for the cells that fail it.
 local SPELL = {}
-local function canCooldown(bag, slot)
-  local id = C_Container.GetContainerItemID and C_Container.GetContainerItemID(bag, slot)
+local function canCooldown(id)
   if not id then return true end
   local v = SPELL[id]
   if v ~= nil then return v end
@@ -1717,8 +1729,14 @@ function ns.UpdateCooldown(b)
   if not cd then return end
   -- An item that cannot be used never carries a cooldown of its own, so its slot is not even asked
   -- (below): the client would only report someone else's global cooldown there.
+  -- The cell already carries the id of the piece it was painted with, so the cooldown pass does not
+  -- have to ask the container who is in the slot again; only a cell with no matching meta falls back.
+  local m = b.meta
+  local id
+  if m and m.id and m.link and m.link == b.link then id = m.id
+  else id = C_Container.GetContainerItemID and C_Container.GetContainerItemID(b.wpeBagID, b:GetID()) end
   local start, duration, enable
-  if canCooldown(b.wpeBagID, b:GetID()) then
+  if canCooldown(id) then
     start, duration, enable = C_Container.GetContainerItemCooldown(b.wpeBagID, b:GetID())
   end
   if start and start > 0 and duration and duration > 0 and enable and enable ~= 0 then
@@ -1778,7 +1796,8 @@ end
 
 local function bindType(link, itemID)
   if not link then return nil end
-  local id = itemID or C_Item.GetItemInfoInstant(link)
+  local instant = ns.ItemInstant or (C_Item and C_Item.GetItemInfoInstant)
+  local id = itemID or instant(link)
   if not id then return nil end
   local v = BIND_CACHE[id]
   if v ~= nil then return v end
@@ -2126,7 +2145,8 @@ function ns.GearItem(id)
   if not id then return false end
   local v = gearMemo[id]
   if v == nil then
-    local cls = select(6, C_Item.GetItemInfoInstant(id))
+    local instant = ns.ItemInstant or (C_Item and C_Item.GetItemInfoInstant)
+    local cls = select(6, instant(id))
     if cls == nil then return false end
     v = GEAR_CLASS[cls] and true or false
     gearMemo[id] = v
@@ -2160,9 +2180,66 @@ local function bagTotal(info, count)
   return all
 end
 
+-- The ring a cell wears, drawn on its own for a cell whose picture already stands: the guard sends a cell
+-- here when the only fact that moved is the unusable verdict, so the textures, the quality overlay and the
+-- badges stay as they were painted and only the edge is redrawn.
+local function paintCellRing(b, bagID, info, iClassID, qi, hl, unusable)
+  local q = info and info.quality
+  ns.SetSlotBorder(b, Theme:C("emptyLine"))
+  -- In the grid the reagent ring means "sits in the reagent bag"; in the grouped view it means "is a
+  -- reagent" by item class, so a Reagents section reads with one ring whatever bag each item came from.
+  -- A profession bag is the same cell as the reagent bag's: its slots take their own kind and refuse the
+  -- rest, so they wear the reagent ring too, and the switch that turns that ring off turns both off.
+  local kind = ns.BagKind and ns.BagKind(bagID)
+  local reagentRing
+  if b.wpeCat then
+    reagentRing = (iClassID == Enum.ItemClass.Tradegoods or iClassID == Enum.ItemClass.Reagent)
+  else
+    reagentRing = (bagID == ns.reagentBag or kind == "prof")
+  end
+  if ns.Bags.ammoTint and not (WarpeeDB and WarpeeDB.hideAmmo)
+     and (kind == "ammo" or kind == "soul") then
+    -- The ammo run's hue, ahead of every other ring: a quiver or an ammo pouch is a container the player
+    -- pointed at on purpose, and the run it makes is what the cells in it belong to. Same colour the empty
+    -- cells of that run wear, so a half-filled quiver reads as one block. The grouped view keeps it as
+    -- well: its cells are filed by category, and this is the one ring that still says which bag an item
+    -- came out of.
+    local r = Theme.colors.ammo
+    ns.SetRarityRing(b, r[1], r[2], r[3], RING_A)
+  elseif ns.Bags.reagentTint and not b.wpeNoReagent and reagentRing then
+    local r = Theme.colors.reagent
+    ns.SetRarityRing(b, r[1], r[2], r[3], RING_A)
+  elseif ns.Bags.unusableBorder and unusable then
+    local R = RED_FONT_COLOR
+    ns.SetRarityRing(b, R.r, R.g, R.b, 1)
+    -- The stamp beside the ring: a cell painted through this path can be a snapshot cell, and the correction
+    -- pass reads the stamp. The ring itself is what it decides on, but a stamp that lies about this pass is
+    -- what the next reader believes.
+    b.wpeSnapRed = hl
+  elseif ns.Bags.qualityBorder
+         -- A quest item ranks above its quality, and it is named as one two ways: the container says so for
+         -- a live slot (qi), and the item's own class says so wherever the container cannot be asked. Only
+         -- the container query was read here, so a class-Questitem piece whose slot the API answers nothing
+         -- for (a bank slot, a pocket cell, an item the client has not described yet) fell through to the
+         -- quality ring -- yellow in the vault, where the class is the test, and a quality colour here.
+         and ((qi and (qi.questID or qi.isQuestItem)) or iClassID == Enum.ItemClass.Questitem) then
+    ns.SetRarityRing(b, QUEST_YELLOW[1], QUEST_YELLOW[2], QUEST_YELLOW[3], RING_QUEST_A)
+  elseif ns.Bags.qualityBorder and q and q >= 0 and ITEM_QUALITY_COLORS[q]
+         and not decorated(b.IconOverlay) and not decorated(b.IconOverlay2) then
+    local c = ITEM_QUALITY_COLORS[q]
+    ns.SetRarityRing(b, c.r, c.g, c.b, RING_A)
+  else
+    ns.SetRarityRing(b)
+  end
+  -- Any other ring means this paint did not draw the red, and the pass that corrects a stale one has to know
+  -- that: a cell painted back to its quality colour keeps no claim on the red it wore before.
+  if not (ns.Bags.unusableBorder and unusable) then b.wpeSnapRed = nil end
+end
+
 function ns.UpdateItemButton(b, force)
+  local instant = ns.ItemInstant or (C_Item and C_Item.GetItemInfoInstant)
   local bagID, slot = b.wpeBagID, b:GetID()
-  local info = C_Container.GetContainerItemInfo(bagID, slot)
+  local info = (ns.ContainerInfo or C_Container.GetContainerItemInfo)(bagID, slot)
   local link = info and (info.hyperlink or info.iconFileID) or false
   local count = info and info.stackCount or 0
   if b.wpeForce or b.wpeTotal then
@@ -2218,21 +2295,11 @@ function ns.UpdateItemButton(b, force)
     if b.wpeUnusableLink == hl and b.wpeUnusableGen == gen and (b.wpeUnusableLinkGen or 0) == lgen then
       unusable = b.wpeUnusable and true or false
     else
-      local liveLink = (C_Container and C_Container.GetContainerItemLink)
-        and C_Container.GetContainerItemLink(bagID, slot)
-      local settled
-      if liveLink == hl then
-        unusable = ns.IsItemUnusable(bagID, slot, hl) and true or false
-        settled = ns.VerdictSettled and ns.VerdictSettled(hl)
-      else
-        local can = ns.SnapshotCanUse
-                    and ns.SnapshotCanUse(hl, select(2, UnitClass("player")),
-                         UnitLevel and UnitLevel("player") or nil, true)
-        -- No answer is not an answer: a record whose item data has not landed is asked about again, which is
-        -- what puts the ring on once it has.
-        settled = can ~= nil
-        unusable = can == false
-      end
+      -- The hyperlink was read off this very slot by GetContainerItemInfo a moment ago, so it is the
+      -- live link already: a second container read to confirm it (and the record branch behind it) could
+      -- only ever agree with it on a live cell.
+      unusable = ns.IsItemUnusable(bagID, slot, hl) and true or false
+      local settled = ns.VerdictSettled and ns.VerdictSettled(hl)
       if settled then b.wpeUnusableLink, b.wpeUnusableGen, b.wpeUnusableLinkGen = hl, gen, lgen end
     end
   end
@@ -2282,6 +2349,20 @@ function ns.UpdateItemButton(b, force)
     ns.ApplyIconZoom(b)
     return b.itemName
   end
+  -- A cell whose only moved fact is the verdict keeps its picture: the red edge is the one thing the read
+  -- changes, and redrawing the textures, the quality overlay and the badges for it was most of the frame a
+  -- skill-up cost. A forced pass and a moved outfit epoch still take the full paint below.
+  if why == "verdict" and not force and info and hl
+     and not (b.meta and b.meta.isGear and b.wpeSetEpoch ~= Sets.epoch) then
+    paintSeenMark(b, link)
+    b.link, b.wpeCount, b.wpeMark, b.wpeQuestKey, b.wpeBound, b.wpeSetEpoch =
+      link, count, mark, qkey, bound, Sets.epoch
+    b.wpeUnusable = unusable
+    b.wpeSearchSet, b.wpeSearchPainted = nil, nil
+    local _, _, _, _, _, iClassID = instant(hl)
+    paintCellRing(b, bagID, info, iClassID, qi, hl, unusable)
+    return b.itemName, true
+  end
   paintSeenMark(b, link)
   b.link, b.wpeCount, b.wpeMark, b.wpeQuestKey, b.wpeBound, b.wpeSetEpoch =
     link, count, mark, qkey, bound, Sets.epoch
@@ -2303,6 +2384,7 @@ function ns.UpdateItemButton(b, force)
     SetItemButtonTexture(b, nil)
     ns.ClearCellIcon(b)
     SetItemButtonCount(b, 0)
+    b.wpeLockShade = false
     SetItemButtonDesaturated(b, false)
     if b.ilvl then b.ilvl:SetText("") end
     clearOverlays(b)
@@ -2354,7 +2436,7 @@ function ns.UpdateItemButton(b, force)
   end
   local iItemID, iType, iSub, iEquipLoc, iIcon, iClassID, iSubID
   if hl then
-    iItemID, iType, iSub, iEquipLoc, iIcon, iClassID, iSubID = C_Item.GetItemInfoInstant(hl)
+    iItemID, iType, iSub, iEquipLoc, iIcon, iClassID, iSubID = instant(hl)
   end
   local isGear = iClassID == Enum.ItemClass.Armor or iClassID == Enum.ItemClass.Weapon
   local texture = info and info.iconFileID
@@ -2428,61 +2510,13 @@ function ns.UpdateItemButton(b, force)
   -- locked. The three (lock, search miss, bag-hover miss) are ORed everywhere that paints, so
   -- whichever paints last is right.
   b.wpeItemLocked = (info and info.isLocked) and true or false
+  b.wpeLockShade = b.wpeItemLocked
   SetItemButtonDesaturated(b, b.wpeItemLocked)
   local icon = b.icon or _G[(b:GetName() or "").."IconTexture"]
   if icon then icon:SetVertexColor(1, 1, 1, 1) end
   local nt = b:GetNormalTexture()
   if nt then nt:SetAlpha(0) end
-  local q = info and info.quality
-  ns.SetSlotBorder(b, Theme:C("emptyLine"))
-  -- In the grid the reagent ring means "sits in the reagent bag"; in the grouped view it means "is a
-  -- reagent" by item class, so a Reagents section reads with one ring whatever bag each item came from.
-  -- A profession bag is the same cell as the reagent bag's: its slots take their own kind and refuse the
-  -- rest, so they wear the reagent ring too, and the switch that turns that ring off turns both off.
-  local kind = ns.BagKind and ns.BagKind(bagID)
-  local reagentRing
-  if b.wpeCat then
-    reagentRing = (iClassID == Enum.ItemClass.Tradegoods or iClassID == Enum.ItemClass.Reagent)
-  else
-    reagentRing = (bagID == ns.reagentBag or kind == "prof")
-  end
-  if ns.Bags.ammoTint and not (WarpeeDB and WarpeeDB.hideAmmo)
-     and (kind == "ammo" or kind == "soul") then
-    -- The ammo run's hue, ahead of every other ring: a quiver or an ammo pouch is a container the player
-    -- pointed at on purpose, and the run it makes is what the cells in it belong to. Same colour the empty
-    -- cells of that run wear, so a half-filled quiver reads as one block. The grouped view keeps it as
-    -- well: its cells are filed by category, and this is the one ring that still says which bag an item
-    -- came out of.
-    local r = Theme.colors.ammo
-    ns.SetRarityRing(b, r[1], r[2], r[3], RING_A)
-  elseif ns.Bags.reagentTint and not b.wpeNoReagent and reagentRing then
-    local r = Theme.colors.reagent
-    ns.SetRarityRing(b, r[1], r[2], r[3], RING_A)
-  elseif ns.Bags.unusableBorder and unusable then
-    local R = RED_FONT_COLOR
-    ns.SetRarityRing(b, R.r, R.g, R.b, 1)
-    -- The stamp beside the ring: a cell painted through this path can be a snapshot cell, and the correction
-    -- pass reads the stamp. The ring itself is what it decides on, but a stamp that lies about this pass is
-    -- what the next reader believes.
-    b.wpeSnapRed = hl
-  elseif ns.Bags.qualityBorder
-         -- A quest item ranks above its quality, and it is named as one two ways: the container says so for
-         -- a live slot (qi), and the item's own class says so wherever the container cannot be asked. Only
-         -- the container query was read here, so a class-Questitem piece whose slot the API answers nothing
-         -- for (a bank slot, a pocket cell, an item the client has not described yet) fell through to the
-         -- quality ring -- yellow in the vault, where the class is the test, and a quality colour here.
-         and ((qi and (qi.questID or qi.isQuestItem)) or iClassID == Enum.ItemClass.Questitem) then
-    ns.SetRarityRing(b, QUEST_YELLOW[1], QUEST_YELLOW[2], QUEST_YELLOW[3], RING_QUEST_A)
-  elseif ns.Bags.qualityBorder and q and q >= 0 and ITEM_QUALITY_COLORS[q]
-         and not decorated(b.IconOverlay) and not decorated(b.IconOverlay2) then
-    local c = ITEM_QUALITY_COLORS[q]
-    ns.SetRarityRing(b, c.r, c.g, c.b, RING_A)
-  else
-    ns.SetRarityRing(b)
-  end
-  -- Any other ring means this paint did not draw the red, and the pass that corrects a stale one has to know
-  -- that: a cell painted back to its quality colour keeps no claim on the red it wore before.
-  if not (ns.Bags.unusableBorder and unusable) then b.wpeSnapRed = nil end
+  paintCellRing(b, bagID, info, iClassID, qi, hl, unusable)
   ns.PaintSlotBg(b)
   local nm = hl and hl:match("%[(.-)%]") or nil
   b.itemName = nm
@@ -2689,14 +2723,20 @@ end
 -- and nothing asked them again when the client had not described the item at paint time. Not a repaint: only
 -- the four edge lines are touched, so a late verdict lands without the flicker a redraw costs -- the paint guard
 -- compares the link and the count and nothing about the verdict. Returns how many cells it corrected.
-function ns.BankRingFill()
+function ns.BankRingFill(needOnly)
   local K = ns.Bank
   local st = K and K.cur
   if not (st and st.live and not K.snap and K.frame and K.frame:IsShown() and ns.Bags.unusableBorder) then return 0 end
   local R = RED_FONT_COLOR
   local painted, left = 0, 0
-  for i = 1, (st.shown or 0) do
-    local b = st.live[i]
+  -- A layout pass hands the cells it actually repainted, so the end-of-pass call does not walk a whole
+  -- bank whose untouched cells already wear the ring they were drawn with. No argument stays the full
+  -- walk the settle beat needs for verdicts that land later.
+  local list = needOnly and st.ringNeed or st.live
+  local count = needOnly and (list and #list or 0) or (st.shown or 0)
+  for i = 1, count do
+    local b = list[i]
+    if needOnly and b then b.wpeRingNeed = nil end
     if b and b.link and b.holder and b.holder:IsShown() and b.wpeBagID then
       local want = ns.SettledVerdict and ns.SettledVerdict(b.link)
       if want == nil then
@@ -2719,6 +2759,7 @@ function ns.BankRingFill()
       end
     end
   end
+  if needOnly then st.ringNeed = nil end
   return painted, left
 end
 
@@ -2840,6 +2881,7 @@ end
 
 function ns.PaintVaultButton(b, d, bagID, forceCount, kind)
   local link = (d and d.l) or false
+  local instant = ns.ItemInstant or (C_Item and C_Item.GetItemInfoInstant)
   -- The answer is computed for whoever is looking, out of the item's own facts: its class, its slot, the
   -- required level against this character, and the client's own can-use. The verdict a capture once wrote
   -- down is deliberately not read -- it described the character at the moment it was taken, so after a level
@@ -2879,20 +2921,25 @@ function ns.PaintVaultButton(b, d, bagID, forceCount, kind)
   -- is guarded by, and both decide what this paint draws: with the border off no red is owed, and a rank
   -- switch lit or put out has to reach the cells already drawn.
   local rankMark = ns.Bags.craftTier and true or false
-  -- A nil answer never counts as "already drawn" while the ring is asked for: it means the item's data had not
-  -- landed yet, and the cell has to be reconsidered on the next pass, which is what puts the ring on once it
-  -- has. With the border off there is no answer to wait for, so the cell is settled like any other.
-  if (canUse ~= nil or not wantRed) and b.link == link and b.wpeCount == count
-     and b.wpeCanUse == canUse and b.wpeRedOn == wantRed and b.wpeRankMark == rankMark then
+  -- The record, the bag and the style generation are part of the key as well: a capture that changed a slot
+  -- hands over a fresh record, a cell that moved bags can change its reagent ring, and a restyle redraws the
+  -- whole saved box. A nil answer is the picture the cell is owed already (the quality ring): the saved-box
+  -- ring pass redraws the edge lines when the answer lands, so the cell is settled like any other.
+  local vaultRec = d or false
+  local vaultGen = ns.Bags.styleGen or 0
+  if b.link == link and b.wpeCount == count
+     and b.wpeCanUse == canUse and b.wpeRedOn == wantRed and b.wpeRankMark == rankMark
+     and b.wpeVaultRec == vaultRec and b.wpeVaultBag == bagID and b.wpeVaultGen == vaultGen then
     return b.itemName
   end
   b.wpeRedOn, b.wpeRankMark = wantRed, rankMark
   b.link, b.wpeCount, b.wpeCanUse = link, count, canUse
+  b.wpeVaultRec, b.wpeVaultBag, b.wpeVaultGen = vaultRec, bagID, vaultGen
   b.vaultLink = d and d.l or nil
   local q = d and d.q
   local iconID, classID, gear, subID, itemID, equipLoc, iType, iSub
   if link then
-    local iid, ity, isub, iloc, ic, cid, sid = C_Item.GetItemInfoInstant(link)
+    local iid, ity, isub, iloc, ic, cid, sid = instant(link)
     iconID, classID, subID, itemID = ic, cid, sid, iid
     iType, iSub, equipLoc = ity, isub, iloc
     gear = (cid == Enum.ItemClass.Armor or cid == Enum.ItemClass.Weapon)
@@ -2918,6 +2965,7 @@ function ns.PaintVaultButton(b, d, bagID, forceCount, kind)
   end
   SetItemButtonTexture(b, iconID)
   SetItemButtonCount(b, count)
+  b.wpeLockShade = false
   SetItemButtonDesaturated(b, false)
   -- A snapshot has no live container, so nothing is ever locked here; clear any lock grey a cell carried
   -- over from a live paint, or ApplySearchToButton would OR it back on over a cached character's item.
@@ -2944,7 +2992,7 @@ function ns.PaintVaultButton(b, d, bagID, forceCount, kind)
     if rankGear and not rankMark then ns.TierClear(b) end
     ns.FitOverlays(b)
     ns.MarkQuestItem(b)
-    ns.MarkSell(b, (C_Item.GetItemInfoInstant(link)), link)
+    ns.MarkSell(b, (instant(link)), link)
     ns.MarkJunk(b, q)
     -- A record written before the flag existed carries no w, and reading that as "not
     -- warbound until equipped" is what turns such a piece into a green BoE badge. The strict
@@ -3113,6 +3161,7 @@ function ns.ApplySearchToButton(b, filters, blocked)
   -- UpdateItemButton/UpdateItemLock just set. The lock does not dim the whole cell (no alpha from
   -- SEARCH_DIM), only greys the art, so a locked-but-matching cell stays readable while it shows it is busy.
   local grey = dim or (b.wpeItemLocked and true or false)
+  b.wpeLockShade = grey
   SetItemButtonDesaturated(b, grey)
   -- Desaturation reaches the icon alone, so the quality ring kept its hue on a dimmed
   -- cell and stayed the one colored thing on it. A color texture greys out under
@@ -3194,9 +3243,14 @@ end
 
 function ns.UpdateItemLock(b)
   if not (b and b.wpeBagID) then return end
-  local info = C_Container.GetContainerItemInfo(b.wpeBagID, b:GetID())
+  local info = (ns.ContainerInfo or C_Container.GetContainerItemInfo)(b.wpeBagID, b:GetID())
   b.wpeItemLocked = (info and info.isLocked) and true or false
-  SetItemButtonDesaturated(b, (b.wpeItemLocked or b.searchMiss or b.bagMiss) and true or false)
+  local shade = (b.wpeItemLocked or b.searchMiss or b.bagMiss) and true or false
+  -- The grey is a texture job on the icon and its corners, and a lock refresh walks every cell of the tab
+  -- the event named; asking for the shade the cell already wears is the whole of that walk's cost.
+  if b.wpeLockShade == shade then return end
+  b.wpeLockShade = shade
+  SetItemButtonDesaturated(b, shade)
 end
 
 -- The slot flags live on the server: a Set comes back through BAG_SLOT_FLAGS_UPDATED, so a
@@ -3484,7 +3538,8 @@ end
 -- two rings with the same id can differ in enchant, gems or track. This test is what
 -- decides between a bare id pin and an exact item string pin.
 function ns.GearID(id)
-  local loc = id and select(4, C_Item.GetItemInfoInstant(id))
+  local instant = ns.ItemInstant or (C_Item and C_Item.GetItemInfoInstant)
+  local loc = id and select(4, instant(id))
   if not (loc and loc ~= "") then return false end
   local max = C_Item.GetItemMaxStackSizeByID and C_Item.GetItemMaxStackSizeByID(id)
   return (tonumber(max) or 1) <= 1
@@ -4189,9 +4244,11 @@ snapRingEv:SetScript("OnEvent", function()
       local left = ns.SnapRingFill()
       if left and left > 0 then ns.SnapRingSoon() end
     elseif ns.BagsRingFill then
-      ns.BagsRingFill()
+      local painted, left = ns.BagsRingFill()
+      if ((painted or 0) > 0 or (left or 0) > 0) and ns.RingSettleSoon then
+        ns.RingSettleSoon("bags")
+      end
     end
-    if ns.RingSettleSoon then ns.RingSettleSoon("bags") end
   end
   if B.Layout then hooksecurefunc(B, "Layout", after) end
   if B.Resume then hooksecurefunc(B, "Resume", after) end
@@ -4208,9 +4265,11 @@ snapRingEv:SetScript("OnEvent", function()
       elseif ns.BankRingFill then
         -- The live grid: the ring each cell should wear now, drawn on the cell that already stands there (see
         -- ns.BankRingFill for why the paint guard cannot answer this on its own).
-        ns.BankRingFill()
+        local painted, left = ns.BankRingFill(true)
+        if ((painted or 0) > 0 or (left or 0) > 0) and ns.RingSettleSoon then
+          ns.RingSettleSoon("bank")
+        end
       end
-      if ns.RingSettleSoon then ns.RingSettleSoon("bank") end
     end
     if K.HideUnclaimed then hooksecurefunc(K, "HideUnclaimed", afterBank) end
   end

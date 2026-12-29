@@ -376,6 +376,11 @@ local function bankDepositMove(bag, slot, alloc, order)
   -- The two pickups below are the game's own calls.
   if not tab then tab, s, key = bankTarget(st, bags, alloc) end
   if tab then
+    -- The account bank is an account-wide container whose tabs are answered by the server (Warcraft Wiki,
+    -- Warband Bank): the piece leaves the bag at once, and the bank slots -- with the repeat slot-changed
+    -- event that reports the move settled -- answer a round trip later. Mark the move here so the cursor's
+    -- release knows its own bank event is still coming and does not arm a guess of its own.
+    if ns.Bank then ns.Bank.depositAt = GetTime() end
     C_Container.PickupContainerItem(bag, slot)
     C_Container.PickupContainerItem(tab, s)
     if CursorHasItem() then ClearCursor() end
@@ -635,11 +640,31 @@ local View = {}
 View.__index = View
 ns.Bank = setmetatable({ state = {}, mode = "bank", query = "" }, View)
 
+-- What a tab holds, ignoring a slot's lock flag. The account bank reports a moved piece twice: once when it
+-- lands and again once the server has settled it (Warcraft Wiki, BAG_UPDATE -- the account bank's tabs are
+-- their own containers and the slot's lock rides with the update), and that second event carries the same
+-- contents. Comparing this key with the one the last full grouped pass drew tells the refresh apart:
+-- unchanged tabs only need their lock dim refreshed, not another capture and layout.
+local function tabSignature(bag)
+  local num = C_Container.GetContainerNumSlots(bag) or 0
+  local read = ns.ContainerInfo or C_Container.GetContainerItemInfo
+  local parts = { num }
+  for slot = 1, num do
+    local info = read(bag, slot)
+    if info and (info.hyperlink or info.itemID) then
+      parts[#parts + 1] = slot .. "=" .. tostring(info.hyperlink or info.itemID) .. "/"
+        .. tostring(info.stackCount or info.count or 1) .. "/" .. (info.isBound and "1" or "0")
+    end
+  end
+  return table.concat(parts, ";")
+end
+
+
 function View:State(mode)
   local st = self.state[mode]
   if not st then
     st = { mode = mode, pool = {}, vpool = {}, bpool = {}, plan = {}, byKey = {}, planned = {}, dirty = {}, labels = {},
-           live = {}, claim = {}, free = 1, bfree = 1,
+           live = {}, claim = {}, free = 1, bfree = 1, tabCache = {},
            planCount = 0, shown = 0, used = 0, total = 0, contentH = 0 }
     self.state[mode] = st
   end
@@ -659,7 +684,7 @@ end
 -- grid, or a shut window) was up reopens as a crosshair nothing will ever take. The bags drop theirs on
 -- hide for exactly this reason.
 function View:DropCatMemory()
-  for _, st in pairs(self.state or {}) do st.catMemory = nil end
+  for _, st in pairs(self.state or {}) do st.catMemory, st.tabCache = nil, nil end
 end
 
 -- The face a block caption is drawn in, and the one its band is drawn in: the body font less two points
@@ -2407,14 +2432,24 @@ function View:PlanCats(st, size, cols, gap, light)
     -- A geometry drag reuses the last full pass's buckets: membership and order cannot move under it.
     buckets, used, total = cached.b, cached.used, cached.total
   else
-  -- While the banker is open and live, hand the bucketer last pass's slot memory so a deposit (into the
+  -- While the bank is open and live, hand the bucketer last pass's slot memory so a deposit (into the
   -- bank) or a withdrawal (out of it) holds the emptied cell as an inert hole instead of reflowing the
   -- grouped view under the cursor, and a returning piece drops back into its own hole. A query holds too,
-  -- since it dims and moves nothing; only a snapshot compacts, having no live container. Recaptured from
-  -- this pass's buckets below.
-  local hold = (not self.snap) and self.bankerOpen and ns.SplitWindowOpen()
+  -- since it dims and moves nothing; only a snapshot compacts, having no live container. Held on every
+  -- live pass, the same as the bags: the memory is dropped when the bank closes, not on a window
+  -- heuristic. Recaptured from this pass's buckets below.
+  local hold = (not self.snap) and self.bankerOpen
+  local tabCache
+  if not self.snap then
+    tabCache = st.tabCache
+    if not tabCache then tabCache = {}; st.tabCache = tabCache end
+  end
   buckets, used, total = ns.Categories:BankBuckets(st.mode, self.snap,
-    self:CatBags(st.mode), hold and (st.catMemory or ns.Categories.EMPTY_MEMORY) or nil)
+    self:CatBags(st.mode), hold and (st.catMemory or ns.Categories.EMPTY_MEMORY) or nil, tabCache,
+    st.passDirty)
+  -- The slots whose contents changed in this pass, per tab: a cell on any other slot of a tab the event
+  -- named has nothing new to draw (see Run).
+  st.passSlots = tabCache and tabCache.changed or nil
   if hold then
     -- The holes this pass drew are kept in the memory, or the piece coming back would have nothing to
     -- land in, and the held cell would compact the moment the next pass saw it unclaimed.
@@ -2561,9 +2596,12 @@ function View:PlanCats(st, size, cols, gap, light)
       -- not it is shown, so each heading in the pool carries one set of points. A divider always draws
       -- its line, since the line is the whole of its heading; only the first group heading skips it,
       -- having nothing above it to seam itself off from.
-      line:ClearAllPoints()
-      ns.SnapPoint(line, "TOPLEFT", st.content, "TOPLEFT", 0, -top)
-      ns.SnapPoint(line, "TOPRIGHT", st.content, "TOPRIGHT", 0, -top)
+      if line.wpeY ~= -top then
+        line:ClearAllPoints()
+        ns.SnapPoint(line, "TOPLEFT", st.content, "TOPLEFT", 0, -top)
+        ns.SnapPoint(line, "TOPRIGHT", st.content, "TOPRIGHT", 0, -top)
+        line.wpeY = -top
+      end
       local seamed = (bk > 1) or (not isHead)
       line:SetShown(seamed)
       if seamed then textY = top + 1 + gapY end
@@ -2575,11 +2613,17 @@ function View:PlanCats(st, size, cols, gap, light)
       local headH
       if isHead then
         fitBankLabel(glabel, ns.Categories:GroupName(band.key), gridW - labelX, true)
-        glabel:ClearAllPoints()
-        ns.SnapPoint(glabel, "TOPLEFT", st.content, "TOPLEFT", labelX, -textY)
+        if glabel.wpeX ~= labelX or glabel.wpeY ~= -textY then
+          glabel:ClearAllPoints()
+          ns.SnapPoint(glabel, "TOPLEFT", st.content, "TOPLEFT", labelX, -textY)
+          glabel.wpeX, glabel.wpeY = labelX, -textY
+        end
         glabel:Show()
-        gcaret:ClearAllPoints()
-        ns.SnapPoint(gcaret, "RIGHT", glabel, "LEFT", -4, 0)
+        if gcaret.wpeGX ~= labelX or gcaret.wpeGY ~= -textY then
+          gcaret:ClearAllPoints()
+          ns.SnapPoint(gcaret, "RIGHT", glabel, "LEFT", -4, 0)
+          gcaret.wpeGX, gcaret.wpeGY = labelX, -textY
+        end
         gcaret:SetDir(open and "down" or "right")
         gcaret:SetTint("dim")
         gcaret:Show()
@@ -2593,10 +2637,14 @@ function View:PlanCats(st, size, cols, gap, light)
       end
       local ghead = self:CatGHead(st, gi)
       ghead.wpeEntry, ghead.wpeCaret, ghead.wpeLabel = band.key, gcaret, glabel
-      ghead:ClearAllPoints()
       local gw = (isHead and glabel:GetStringWidth()) or 0
-      ns.SnapPoint(ghead, "TOPLEFT", st.content, "TOPLEFT", labelX - 13, -top)
-      ns.SnapPoint(ghead, "BOTTOMRIGHT", st.content, "TOPLEFT", labelX + gw, -(top + headH))
+      local gx, gy, gr, gb = labelX - 13, -top, labelX + gw, -(top + headH)
+      if ghead.wpeGX ~= gx or ghead.wpeGY ~= gy or ghead.wpeGR ~= gr or ghead.wpeGB ~= gb then
+        ghead:ClearAllPoints()
+        ns.SnapPoint(ghead, "TOPLEFT", st.content, "TOPLEFT", gx, gy)
+        ns.SnapPoint(ghead, "BOTTOMRIGHT", st.content, "TOPLEFT", gr, gb)
+        ghead.wpeGX, ghead.wpeGY, ghead.wpeGR, ghead.wpeGB = gx, gy, gr, gb
+      end
       ghead:SetShown(isHead)
     end
     -- A folded band keeps its heading but draws no sections: an empty range is the same thing as
@@ -2643,10 +2691,15 @@ function View:PlanCats(st, size, cols, gap, light)
       end
       local room = beside and (sw - capX + math.floor(GUTX / 2)) or (gridW - sx - capX)
       local truncated = fitBankLabel(label, b.name, room, true)
-      label:ClearAllPoints()
       -- SnapPoint like the bags: sy is a float shelf offset, so a raw SetPoint drew the caption a
-      -- fraction off the pixel grid and it read fuzzy against the crisp cells.
-      ns.SnapPoint(label, "TOPLEFT", st.content, "TOPLEFT", sx + capX, -sy)
+      -- fraction off the pixel grid and it read fuzzy against the crisp cells. Re-pointed only when the
+      -- place moved, as in the bags: the same fractional target written again can land a pixel off.
+      local lx, ly = sx + capX, -sy
+      if label.wpeX ~= lx or label.wpeY ~= ly then
+        label:ClearAllPoints()
+        ns.SnapPoint(label, "TOPLEFT", st.content, "TOPLEFT", lx, ly)
+        label.wpeX, label.wpeY = lx, ly
+      end
       label:Show()
       -- The caption's right-click transfer handle: a drawn section (not Empty) carries its own slots so
       -- a right click withdraws the lot to the bags. Sized to the caption row. A truncated name also
@@ -2655,9 +2708,16 @@ function View:PlanCats(st, size, cols, gap, light)
         local hit = self:CatHit(st, li)
         hit.wpeSlots = b.slots
         hit.wpeFull, hit.wpeCut = b.name or "", truncated
-        hit:ClearAllPoints()
-        ns.SnapPoint(hit, "TOPLEFT", st.content, "TOPLEFT", sx, -sy)
-        hit:SetSize(math.max(1, sw), capH)
+        local hw = math.max(1, sw)
+        if hit.wpeX ~= sx or hit.wpeY ~= -sy then
+          hit:ClearAllPoints()
+          ns.SnapPoint(hit, "TOPLEFT", st.content, "TOPLEFT", sx, -sy)
+          hit.wpeX, hit.wpeY = sx, -sy
+        end
+        if hit.wpeSW ~= hw or hit.wpeSH ~= capH then
+          hit:SetSize(hw, capH)
+          hit.wpeSW, hit.wpeSH = hw, capH
+        end
         hit:Show()
       elseif st.catHits and st.catHits[li] then
         st.catHits[li]:Hide()
@@ -2667,11 +2727,21 @@ function View:PlanCats(st, size, cols, gap, light)
         -- One sample free-slot tile under the caption, bound to nothing (no bag/slot), so it carries no
         -- taint and just shows the number. Pooled on st like the slot cells.
         local tile = self:EmptyTile(st, 1)
-        ns.SnapSize(tile, size, size)
-        tile.count:SetText(tostring(free))
+        if tile.wpeSW ~= size or tile.wpeSH ~= size then
+          ns.SnapSize(tile, size, size)
+          tile.wpeSW, tile.wpeSH = size, size
+        end
+        if tile.wpeCount ~= free then
+          tile.wpeCount = free
+          tile.count:SetText(tostring(free))
+        end
         self:FitEmptyCount(tile, size)
-        tile:ClearAllPoints()
-        ns.SnapPoint(tile, "TOPLEFT", st.content, "TOPLEFT", sx, -(sy + capH))
+        local ty = -(sy + capH)
+        if tile.wpeX ~= sx or tile.wpeY ~= ty then
+          tile:ClearAllPoints()
+          ns.SnapPoint(tile, "TOPLEFT", st.content, "TOPLEFT", sx, ty)
+          tile.wpeX, tile.wpeY = sx, ty
+        end
         tile:Show()
         shownEmpty = true
         secH = capH + size
@@ -2688,9 +2758,15 @@ function View:PlanCats(st, size, cols, gap, light)
             -- it needs none of the pooled cell machinery.
             holes = holes + 1
             local t = self:CatHole(st, holes)
-            ns.SnapSize(t, size, size)
-            t:ClearAllPoints()
-            ns.SnapPoint(t, "TOPLEFT", st.content, "TOPLEFT", cx, cy)
+            if t.wpeSW ~= size or t.wpeSH ~= size then
+              ns.SnapSize(t, size, size)
+              t.wpeSW, t.wpeSH = size, size
+            end
+            if t.wpeX ~= cx or t.wpeY ~= cy then
+              t:ClearAllPoints()
+              ns.SnapPoint(t, "TOPLEFT", st.content, "TOPLEFT", cx, cy)
+              t.wpeX, t.wpeY = cx, cy
+            end
             t:Show()
           else
             n = n + 1
@@ -2714,10 +2790,20 @@ function View:PlanCats(st, size, cols, gap, light)
       local zone = self:CatZone(st, li)
       zone.wpeActive = true
       zone.wpeId = (not isEmpty) and b.id or nil
-      if zone.hint then zone.hint:SetText(ns.Upper(b.name or "")) end
-      zone:ClearAllPoints()
-      ns.SnapPoint(zone, "TOPLEFT", st.content, "TOPLEFT", sx, -sy)
-      zone:SetSize(math.max(1, sw), math.max(capH, secH))
+      if zone.hint and zone.wpeHint ~= b.name then
+        zone.wpeHint = b.name
+        zone.hint:SetText(ns.Upper(b.name or ""))
+      end
+      local zw, zh = math.max(1, sw), math.max(capH, secH)
+      if zone.wpeSX ~= sx or zone.wpeSY ~= -sy then
+        zone:ClearAllPoints()
+        ns.SnapPoint(zone, "TOPLEFT", st.content, "TOPLEFT", sx, -sy)
+        zone.wpeSX, zone.wpeSY = sx, -sy
+      end
+      if zone.wpeSW ~= zw or zone.wpeSH ~= zh then
+        zone:SetSize(zw, zh)
+        zone.wpeSW, zone.wpeSH = zw, zh
+      end
       zone:Hide()
       shelfX = sx + sw
       shelfH = math.max(shelfH, secH)
@@ -2864,21 +2950,37 @@ end
 -- the pool answers with the button, so a drop can be handed to the cell's own behaviour (the game's item
 -- button merges a stack or swaps two pieces) instead of the section's plain stow. A snapshot draws other
 -- people's items and has no live container, so it never answers.
+local function cursorRect(f)
+  if f.GetRect then
+    local l, btm, w, h = f:GetRect()
+    if l and w then return l, l + w, btm + h, btm end
+  end
+  return f:GetLeft(), f:GetRight(), f:GetTop(), f:GetBottom()
+end
+
 function View:CellUnderCursor()
   local st = self.cur
   if self.snap or not (st and st.plan) then return nil end
   local cx, cy = GetCursorPosition()
   if not cx then return nil end
+  local f = self.frame
+  local fs = f and f.GetEffectiveScale and f:GetEffectiveScale()
+  if not (fs and fs > 0) then fs = nil end
+  local px, py
+  if fs then px, py = cx / fs, cy / fs end
   for i = 1, (st.planCount or 0) do
     local c = st.plan[i]
     local b = st.live[i]
     local h = b and b.holder
     if c and c.bag and h and h:IsShown() then
-      local s = h:GetEffectiveScale()
-      local l, r, t, btm = h:GetLeft(), h:GetRight(), h:GetTop(), h:GetBottom()
-      if s and s > 0 and l then
-        local px, py = cx / s, cy / s
-        if px >= l and px <= r and py >= btm and py <= t then return c.bag, c.slot, b end
+      local l, r, t, btm = cursorRect(h)
+      local x, y = px, py
+      if not x then
+        local s = h:GetEffectiveScale()
+        if not (s and s > 0) then s = nil else x, y = cx / s, cy / s end
+      end
+      if x and l then
+        if x >= l and x <= r and y >= btm and y <= t then return c.bag, c.slot, b end
       end
     end
   end
@@ -2939,11 +3041,13 @@ end
 
 -- Set the held piece down on a section of the grouped view. Where it goes is the bank body's own drop
 -- (DropToBackground: a piece from the bags is deposited into this mode, one of this mode's own goes back
--- to its slot), with one exception: a release over a live cell with no pin armed is forwarded to that
--- exact slot, so the game merges a stack or swaps two pieces the way its own grid does — the section box
--- would otherwise eat the drop. With drag-to-pin armed the piece is pinned to this section after the
--- stow, since PinItem writes the category membership and moves nothing. Reads the cursor and places
--- through unprotected calls only, driven by the player's own release, so it stays taint free.
+-- to its slot), with two exceptions. A release over a live cell with no pin armed is forwarded to that
+-- exact slot, so the game merges a stack or swaps two pieces the way its own grid does - the section box
+-- would otherwise eat the drop. With drag-to-pin armed the piece is pinned to this section: one already
+-- in this mode's containers only has its filing rewritten and keeps its slot, one from elsewhere is
+-- deposited first as a plain body drop does. PinItem writes the category membership and moves nothing.
+-- Reads the cursor and places through unprotected calls only, driven by the player's own release, so
+-- it stays taint free.
 function View:DropToCategory(targetId)
   if self.snap or not CursorHasItem() then return end
   local ctype, cid = GetCursorInfo()
@@ -2959,7 +3063,16 @@ function View:DropToCategory(targetId)
       return
     end
   end
-  self:DropToBackground()
+  if pin and self:CursorInMode() then
+    -- Pinning is the whole gesture for a piece already in this mode's containers: ClearCursor returns
+    -- it to its own slot and PinItem only rewrites the filing. Stowing it, as a plain body drop does,
+    -- would move it to a free slot, and a re-file must leave the slot alone.
+    ClearCursor()
+    self:Layout()
+    if ns.Options and ns.Options.RefreshOpen then ns.Options:RefreshOpen() end
+  else
+    self:DropToBackground()
+  end
   -- Pin after the stow: the piece lives here now (or already did), and PinItem only records where it
   -- belongs. A drop on the very section the rules already file it under unfiles inside PinItem.
   if pin then
@@ -3025,6 +3138,10 @@ end
 -- drag costs nothing per frame beyond the highlight below. Declared before SyncCatZones so that function
 -- can reach it as an upvalue.
 local bankDropWatch = CreateFrame("Frame")
+-- How long after a deposit this addon placed itself the cursor's release still belongs to it: the account
+-- bank confirms through the server (Warcraft Wiki, Warband Bank), so the bank's own slot-changed event lands
+-- a round trip after the move is sent, and a quick move is the player's own.
+local DEPOSIT_GRACE = 0.25
 
 -- Flip every section target of the current view at once: on while a piece rides the cursor in the grouped
 -- view, off the rest of the time so the cells click through as normal. Called on each cursor change and at
@@ -3067,7 +3184,16 @@ bankDropWatch:SetScript("OnEvent", function()
   -- full bank layout a cursor change used to queue -- capture over every tab included -- is what made
   -- lifting one piece stall with this window open. The release is the first moment the bank can
   -- have changed, and it is the case the note above is about.
-  if b.wasHeld and not held then b:QueueRefresh() end
+  if b.wasHeld and not held then
+    -- A deposit this addon places itself (a right click on a cell, a category or a chip) always answers with
+    -- the bank's own slot-changed event, even at the account bank where it comes from the server (Warcraft
+    -- Wiki, Warband Bank, and BAG_UPDATE, where the account bank's tabs are their own containers and the
+    -- slot's lock is reported in a second event). Arming the fallback as well laid the whole window out just
+    -- before that event arrived. Only a move the player's own cursor made still takes the fallback.
+    local own = b.depositAt and (GetTime() - b.depositAt) < DEPOSIT_GRACE
+    b.depositAt = nil
+    if not own then b:QueueRefresh(nil, true) end
+  end
   b.wasHeld = held
   b:SyncCatZones()
 end)
@@ -3557,6 +3683,11 @@ end
 function View:Run(st, repaint)
   local size = st.iconSize
   local snap = self.snap
+  -- The tabs this pass heard about (see LayoutMode): cells of untouched tabs keep their last paint. Captured
+  -- in a local so the sliced fill below sees the same set on every frame it lands on.
+  local passDirty = st.passDirty
+  local passSlots = st.passSlots
+  st.passDirty = nil
   -- The fill flag carries the pass's own token, not a bare true: the wait in Layout is what keeps a
   -- half-drawn plan from being replaced mid-fill, and a pass that is replaced has to be able to see
   -- whether the flag is still its own before it lets go of it.
@@ -3568,7 +3699,8 @@ function View:Run(st, repaint)
     -- pays it twice. Only a live container can have an empty slot -- a snapshot draws what the vault
     -- recorded, which is the vault's own pool -- and a slot that is mid-move reads as held (the record
     -- carries its lock), so a slot being written is never the bare one.
-    local bare = (not snap) and (C_Container.GetContainerItemInfo(c.bag, c.slot) == nil)
+    local bare = (not snap)
+      and ((ns.ContainerInfo or C_Container.GetContainerItemInfo)(c.bag, c.slot) == nil)
     local b = self:Acquire(st, c, bare)
     if not b then return end
     local h = b.holder
@@ -3598,7 +3730,7 @@ function View:Run(st, repaint)
     -- else to tell it the recipe changed, and the guarded repaint below would leave the ring of the view
     -- it was drawn in, so the link is dropped when the flag itself flips and not only on a full repaint.
     local cat = self:CatMode()
-    if repaint or b.wpeCat ~= cat then
+    if repaint or b.wpeCat ~= cat or b.wpeForce ~= c.force then
       b.link = nil
     end
     if not h:IsShown() then h:Show() end
@@ -3611,7 +3743,19 @@ function View:Run(st, repaint)
       ns.PaintBareCell(b)
     elseif snap then
       ns.PaintVaultButton(b, ns.Vault:Slot(st.mode, c.bag, c.slot), c.bag, c.force)
+    elseif passDirty and b.link ~= nil and (not passDirty[c.bag]
+           or (passSlots and passSlots[c.bag] ~= nil and passSlots[c.bag] ~= true
+               and not (type(passSlots[c.bag]) == "table" and passSlots[c.bag][c.slot] == true))) then
+      -- The pass names the tabs this batch of events touched and the slots inside them whose contents
+      -- differ: a cell that stayed on the same untouched slot still holds the picture its last paint
+      -- drew, so only the crop needs its usual check.
+      ns.ApplyIconZoom(b)
     else
+      -- The ring pass at the end of the layout asks only the cells this pass repainted; an untouched
+      -- cell still wears the ring its last paint gave it.
+      local need = st.ringNeed
+      if not need then need = {}; st.ringNeed = need end
+      if not b.wpeRingNeed then b.wpeRingNeed = true; need[#need + 1] = b end
       ns.UpdateItemButton(b)
     end
     ns.ApplySearchToButton(b, self.filters)
@@ -3700,7 +3844,19 @@ function View:LayoutMode(st, light)
   -- alone and the trailing full pass still sees the change and repaints once.
   if not light then st.paintKey = key end
   self:BeginPass(st)
-  wipe(st.dirty)
+  -- The tabs this pass heard about: handed to Run so cells of untouched tabs skip the repaint. Only a
+  -- full live pass with a known dirty set uses it; a whole-bank pass (needLayout) paints everything.
+  local passDirty
+  if not light and not self.snap and not st.needLayout then
+    if next(st.dirty) then
+      passDirty = st.dirty
+      st.dirty = {}
+    elseif st.passDirty and next(st.passDirty) then
+      passDirty = st.passDirty
+    end
+  end
+  st.passDirty = passDirty
+  if not passDirty then wipe(st.dirty) end
   st.needLayout = nil
   local n, contentH, used, total = self:Plan(st, size, cols, gap, light)
   st.shown, st.used, st.total = n, used, total
@@ -3752,6 +3908,11 @@ function View:LayoutMode(st, light)
     end
   end
   self:Run(st, repaint)
+  if not light and st == self.cur and not self.snap and self:CatMode() then
+    local sig = st.catTabSig or {}
+    st.catTabSig = sig
+    for _, bag in ipairs(self:CatBags(st.mode)) do sig[bag] = tabSignature(bag) end
+  end
 end
 
 function View:Layout(light)
@@ -3892,9 +4053,9 @@ function View:Sort()
   -- cache is dropped with them, so the pass that follows files the bank again instead of replaying holes
   -- over slots the sort has already filled.
   local st = self.cur
-  if st and (st.catMemory or st.planCache) then
+  if st and (st.catMemory or st.planCache or st.tabCache) then
     self:HideCatHoles(st, 0)
-    st.catMemory, st.planCache = nil, nil
+    st.catMemory, st.planCache, st.tabCache = nil, nil, nil
   end
   if PlaySound and SOUNDKIT and SOUNDKIT.UI_BAG_SORTING_01 then
     PlaySound(SOUNDKIT.UI_BAG_SORTING_01)
@@ -4155,6 +4316,49 @@ function View:RefreshLock(bag, slot)
   if b and not b.wpeBare then ns.UpdateItemLock(b) end
 end
 
+-- The tabs in st.dirty whose contents differ from the last full grouped pass (see tabSignature). nil
+-- when no grouped pass has stored a signature yet or when every dirty tab still holds what was drawn; the
+-- second return says whether anything was dirty at all. Reads each dirty tab's signature once: the same
+-- walk answers whether a refresh is only a lock change, and which tabs a capture and a paint pass really
+-- have to cover.
+function View:DirtyChanged(st)
+  local sig = st.catTabSig
+  local any = next(st.dirty) ~= nil
+  if not sig then return nil, any end
+  local changed
+  for bag in pairs(st.dirty) do
+    if sig[bag] ~= tabSignature(bag) then
+      if not changed then changed = {} end
+      changed[bag] = true
+    end
+  end
+  return changed, any
+end
+
+-- The contents did not change, only a slot's lock flag did: dim or undim the cells on screen and leave the
+-- layout where it stands. A settle event names a whole tab, yet only the piece that just moved has a lock
+-- to change, so the slot is read here once (the signature check above already warmed the cache) and the
+-- cell is handed to UpdateItemLock only when its lock or shade differs from what it already wears. Sending
+-- every cell of the tab through the repaint was the whole cost of this walk.
+function View:RelockDirty(st)
+  local read = ns.ContainerInfo or C_Container.GetContainerItemInfo
+  for bag in pairs(st.dirty) do
+    local num = C_Container.GetContainerNumSlots(bag) or 0
+    for slot = 1, num do
+      local b = st.byKey and st.byKey[bag * 1000 + slot]
+      if b and not b.wpeBare and b.wpeBagID then
+        local info = read(bag, slot)
+        local locked = (info and info.isLocked) and true or false
+        local shade = (locked or b.searchMiss or b.bagMiss) and true or false
+        if b.wpeItemLocked ~= locked or b.wpeLockShade ~= shade then
+          ns.UpdateItemLock(b)
+        end
+      end
+    end
+  end
+  wipe(st.dirty)
+end
+
 function View:UpdateDirty()
   local st = self.cur
   if self.snap then return end
@@ -4163,11 +4367,20 @@ function View:UpdateDirty()
   -- repaint would leave it drawn under the wrong caption. Rebuild the whole pass, as the bags do. The
   -- anti-jump while a banker is open lives in PlanCats (slot memory + holes), not here.
   if self:CatMode() then
-    if next(st.dirty) then wipe(st.dirty); self:Layout() end
+    if next(st.dirty) then
+      local dirty = st.dirty
+      st.dirty, st.passDirty = {}, dirty
+      self:Layout()
+    end
     return
   end
   local total, used = self:CountSlots(st.mode)
-  if total ~= st.total then wipe(st.dirty); self:Layout(); return end
+  if total ~= st.total then
+    local dirty = st.dirty
+    st.dirty, st.passDirty = {}, dirty
+    self:Layout()
+    return
+  end
   st.used = used
   local q = self.drawQueue or {}
   self.drawQueue = q
@@ -4180,7 +4393,12 @@ function View:UpdateDirty()
       -- holds something now -- and only a pass can build the cell that draws it -- or it is still empty and
       -- has nothing to repaint. Either way the answer is the whole pass, which re-reads every slot and
       -- hands each entry the kind of cell it wants.
-      if b and b.wpeBare then wipe(st.dirty); self:Layout(); return end
+      if b and b.wpeBare then
+        local dirty = st.dirty
+        st.dirty, st.passDirty = {}, dirty
+        self:Layout()
+        return
+      end
       if b then n = n + 1; q[n] = b end
     end
   end
@@ -4238,7 +4456,7 @@ function View:TouchDirty()
     -- return is that guard's verdict: true only where the cell was really drawn.
     local _, painted = ns.UpdateItemButton(b)
     if not painted then return end
-    local info = C_Container.GetContainerItemInfo(b.wpeBagID, b:GetID())
+    local info = (ns.ContainerInfo or C_Container.GetContainerItemInfo)(b.wpeBagID, b:GetID())
     if cat and not (info and (info.hyperlink or info.itemID)) then
       -- Emptied in the grouped view: the place is a hole from now on, so it is crossed out on this very
       -- repaint instead of standing empty until the next pass reflows the section.
@@ -4249,30 +4467,22 @@ function View:TouchDirty()
   end, nil, st.drawToken)
 end
 
-function View:QueueRefresh(bagID)
-  -- The bank's containers just changed, so a deposit whose slot now holds its piece has landed: release the
-  -- claim here instead of waiting for the next click to notice, so a slot filled and later emptied between
-  -- two clicks is already free again.
-  if ns.ReleaseBankClaims then ns.ReleaseBankClaims() end
-  if not (self.frame and self.frame:IsShown() and self.cur) then return end
-  if bagID then
-    local owner = OWNER[bagID]
-    if owner and owner ~= self.cur.mode then return end
-    self.cur.dirty[bagID] = true
-  else
-    self.cur.needLayout = true
-  end
-  -- A paced run is moving: the dirt is recorded above, but the capture, the tabs and the layout are spaced
-  -- by the run's own gap (Cats.RUN_GAP, then the run's final pass) instead of one per moved piece. What a
-  -- spaced pass costs is the plan walk plus the cells that actually moved: the paint below keeps each link
-  -- and lets UpdateItemButton's own guard skip the cells the run never touched.
-  if ns.Categories and ns.Categories.MoveQuiet and ns.Categories:MoveQuiet() then
+-- Record the refresh as due and arm the one timer that runs it. The dirt itself is already in st.dirty
+-- (or st.needLayout): a named refresh marked its tab, an unnamed one marked the tabs it could not name.
+local function armRefresh(self, named)
+  self.refreshGen = (self.refreshGen or 0) + 1
+  -- A paced run is moving: the dirt is recorded by the caller, but the capture, the tabs and the layout are
+  -- spaced by the run's own gap (Cats.RUN_GAP, then the run's final pass) instead of one per moved piece.
+  -- What a spaced pass costs is the plan walk plus the cells that actually moved: the paint below keeps
+  -- each link and lets UpdateItemButton's own guard skip the cells the run never touched.
+  local moving = ns.Categories and ns.Categories.MoveQuiet and ns.Categories:MoveQuiet()
+  if moving then
     local now = GetTime()
     if (now - (self.viewT or 0)) < (ns.Categories.PassGap and ns.Categories:PassGap() or 1) then
       -- Between the spaced passes the window is kept alive where the pieces stand. A slot-changed event
       -- names no tab, so every tab of this bank is the suspect here and they all join the sweep; the
       -- layout itself waits, since re-bucketing the window per piece is what the wide gap is avoiding.
-      if not bagID then
+      if not named then
         for _, tab in ipairs(self:CatBags(self.cur.mode)) do self.cur.dirty[tab] = true end
       end
       self:TouchDirty()
@@ -4288,29 +4498,134 @@ function View:QueueRefresh(bagID)
   self.refreshPending = true
   C_Timer.After(0.1, function()
     self.refreshPending = nil
+    self.passGen = (self.passGen or 0) + 1
     local st = self.cur
+    local moving = ns.Categories and ns.Categories.MoveQuiet and ns.Categories:MoveQuiet()
+    -- A second slot-changed event that only reports the move settled carries the same contents the last
+    -- full grouped pass drew (see tabSignature): there is nothing to capture or lay out, only a lock flag
+    -- to refresh on the cells on screen. The same walk names the tabs whose contents really moved, so a
+    -- capture and a paint pass that heard about several tabs cover only those.
+    local canDiff = (not moving) and st and self:CatMode() and not self.snap
+                    and not st.needLayout and not st.filling
+    local catSig = canDiff and st.catTabSig
+    local changed, anyDirty
+    if canDiff then changed, anyDirty = self:DirtyChanged(st) end
+    local same = catSig and self.bankerOpen and anyDirty and changed == nil
     if self.bankerOpen and not self.snap and st then
       -- The capture is held off while a run is moving, and it is the one run-sized thing in this body. A
       -- slot-changed event names no bag, so the capture it asks for is the whole bank: every tab rescanned
       -- and an item level read for every piece of gear in them -- several times a second, for a snapshot
       -- nothing on screen reads (the live cells read the containers themselves, and a deposit's own target
       -- slots are read by the pump). That is what made a transfer's passes cost many times their layout,
-      -- with every arrived piece asking for it again. The run's final pass captures everything once, after
-      -- the pieces have landed: settleViews drops the quiet flag and then asks for this refresh. SetTabs
-      -- stays -- a handful of reads for the tab strip, which is on screen.
-      local moving = ns.Categories and ns.Categories.MoveQuiet and ns.Categories:MoveQuiet()
-      if not moving then
-        ns.Vault:Capture(st.mode, (not st.needLayout) and next(st.dirty) and st.dirty or nil)
+      -- with every arrived piece asking for it again. Neither is it needed for a repeat event whose tabs
+      -- still hold what the last pass drew, and a batch that named several tabs captures only the ones
+      -- whose signature actually moved. The run's final pass captures everything once, after the pieces
+      -- have landed: settleViews drops the quiet flag and then asks for this refresh. SetTabs stays -- a
+      -- handful of reads for the tab strip, which is on screen.
+      if not moving and not same then
+        local only = nil
+        if not st.needLayout then
+          if catSig then only = changed or {}
+          elseif next(st.dirty) then only = st.dirty end
+        end
+        ns.Vault:Capture(st.mode, only)
       end
       ns.Vault:SetTabs(st.mode, self:LiveTabMeta(st.mode))
     end
     if not (st and self.frame and self.frame:IsShown()) then return end
+    if same then
+      self:RelockDirty(st)
+      return
+    end
+    -- A tab the batch named but whose contents still match the pass gets its lock flags refreshed here and
+    -- is left out of the capture and the paint below: only the tabs that really moved are laid out again.
+    if catSig and changed then
+      local unchanged
+      for bag in pairs(st.dirty) do
+        if not changed[bag] then
+          if not unchanged then unchanged = {} end
+          unchanged[bag] = true
+        end
+      end
+      if unchanged then
+        st.dirty = unchanged
+        self:RelockDirty(st)
+        st.dirty = changed
+      end
+    end
     if st.needLayout or st.filling then
       self:Layout()
     else
       self:UpdateDirty()
     end
   end)
+end
+
+function View:QueueRefresh(bagID, afterDrop)
+  -- The bank's containers just changed, so a deposit whose slot now holds its piece has landed: release the
+  -- claim here instead of waiting for the next click to notice, so a slot filled and later emptied between
+  -- two clicks is already free again.
+  if ns.ReleaseBankClaims then ns.ReleaseBankClaims() end
+  local moving = ns.Categories and ns.Categories.MoveQuiet and ns.Categories:MoveQuiet()
+  if afterDrop and not moving then
+    -- A drop is only the first sign of a bank move: the slot update usually arrives a moment later, from
+    -- the server, and asking for the whole bank layout right away raced that event and laid the window
+    -- out twice whenever the timer fired first. Give the bank's own event a moment to ask for its pass;
+    -- only a move that lands with no event at all (between two bank tabs) falls back to this one.
+    -- Nothing is forgotten here either: the bank's own event drops the tab it names, and the fallback
+    -- drops the tabs of the mode on screen. Wiping every bank tab at the drop made the pass that followed
+    -- re-read the whole bank from the client for an event that had not landed yet.
+    if self.refreshPending then return end
+    local gen = self.refreshGen or 0
+    local seq = (self.dropSeq or 0) + 1
+    self.dropSeq = seq
+    C_Timer.After(0.3, function()
+      if self.dropSeq ~= seq or (self.refreshGen or 0) ~= gen then return end
+      if not (self.frame and self.frame:IsShown() and self.cur) then return end
+      self:QueueDirtyTabs()
+    end)
+    return
+  end
+  if ns.ContainerInfoForget then
+    if bagID then ns.ContainerInfoForget(bagID)
+    elseif ns.ContainerInfoForgetBank then ns.ContainerInfoForgetBank() end
+  end
+  if not (self.frame and self.frame:IsShown() and self.cur) then return end
+  if bagID then
+    local owner = OWNER[bagID]
+    if owner and owner ~= self.cur.mode then return end
+    self.cur.dirty[bagID] = true
+    self.tabSeq = (self.tabSeq or 0) + 1
+  else
+    self.cur.needLayout = true
+  end
+  armRefresh(self, bagID ~= nil)
+end
+
+-- A bank change that named no tab (a manual drop whose own event is late or never came): forget and mark
+-- the tabs of the mode on screen rather than forcing a whole-bank layout. The timer's signature check then
+-- keeps a tab that still holds what was drawn on the same-content path (lock flags only), captures only
+-- the tabs that really moved, and hands the paint pass only those. The grid's own dirty path reads the
+-- same set, so this works in both views.
+function View:QueueDirtyTabs()
+  if ns.ReleaseBankClaims then ns.ReleaseBankClaims() end
+  if not (self.frame and self.frame:IsShown() and self.cur) then return end
+  local st = self.cur
+  local tabs = (not self.snap) and self.CatBags and self:CatBags(st.mode)
+  if tabs and #tabs > 0 then
+    for _, tab in ipairs(tabs) do
+      if ns.ContainerInfoForget then ns.ContainerInfoForget(tab) end
+      st.dirty[tab] = true
+    end
+    self.tabSeq = (self.tabSeq or 0) + 1
+    armRefresh(self, true)
+  else
+    -- A snapshot has no live containers to forget, and a state with no tab list has nothing to mark: the
+    -- old whole-window pass is the safe answer for both.
+    if ns.ContainerInfoForgetBank then ns.ContainerInfoForgetBank() end
+    st.needLayout = true
+    armRefresh(self, false)
+  end
 end
 function View:Refresh()
   if self.frame and self.frame:IsShown() then self:Layout() end
@@ -4378,6 +4693,7 @@ function View:Place()
 end
 
 function View:OnBankOpened()
+  if ns.ContainerInfoForgetBank then ns.ContainerInfoForgetBank() end
   self:Build()
   self:BuildBuyButtons()
   ns.Vault:SetView("bank", nil)
@@ -4419,6 +4735,7 @@ function View:OpenSnapshot(mode)
 end
 
 function View:OnBankClosed()
+  if ns.ContainerInfoForgetBank then ns.ContainerInfoForgetBank() end
   self:HideTabSettings()
   -- A snapshot is local and browsable without a banker, so losing the banker while
   -- looking at someone else's bank keeps the window and only drops the live parts.
