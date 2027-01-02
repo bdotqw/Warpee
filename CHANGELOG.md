@@ -1,25 +1,19 @@
-## 15.4
+## 15.5
 
-- Optimized, redrawing of bags, bank and warband shown as categories when items are moved, sold or crafted
-- Optimized, updating of the bags and bank after a profession skill-up
-- Optimized, updating of the bank and warband after an item is put into them
-- Fixed, empty spots being lost in bags shown as categories when a new item arrives
-- Fixed, items flickering in bags shown as categories when moved, swapped or crafted
-- Fixed, items in the bank shown as categories changing places while you move something else in the bank
-- Fixed, Alt-dragging an item onto a category moving it to another slot
-- Fixed, the red outline on items you cannot use not appearing in saved bags and the saved bank until the window was reopened
-- Fixed, the red outline not appearing on recipes when you know the profession but not the one for the recipe's expansion, or your skill in it is too low (for example, Shadowlands Enchanting)
-- Fixed, saved bags and the saved bank not redrawing after a new capture or a change of theme, font or badges
-- Fixed, section headers and labels drifting or turning blurry in bags and the bank shown as categories
+- Added, a clear button at the end of search and text fields
+- Fixed, the Recent row in the pocket keeping a moved item in its old place
+- Fixed, the Sort button not closing gaps in the Recent row in bags and the pocket, including on the first sort or reopening right after an item is sold or used
+- Fixed, items the auction house will not take not being dimmed when opening or reopening the auction house, including after sorting
+- Fixed, Transferable currencies only hiding warband currencies this character has never earned, and not staying selected for a transfer
+- Fixed, free bag slot numbers not following the size and corner settings of item counts
+- Fixed, the currency list and the character list not fitting the bags or bank window when it shrinks or grows
+- Fixed, cell outlines in the bags and the bank in category or grid view picking up a wrong tint or fading after switching views, and the reagent bag losing an outline on each switch
 
-- Оптимизирована перерисовка сумок, банка и банка отряда в виде категорий при перемещении, продаже и крафте предметов
-- Оптимизировано обновление сумок и банка после повышения навыка профессии
-- Оптимизировано обновление банка и банка отряда после помещения в них предмета
-- Исправлено исчезновение пустых мест в сумках в виде категорий при появлении нового предмета
-- Исправлено мигание предметов в сумках в виде категорий при перемещении, обмене местами и крафте
-- Исправлено смещение предметов в банке в виде категорий при перемещении других предметов
-- Исправлено перетаскивание предмета с Alt на категорию, переносившее его в другую ячейку
-- Исправлено появление красной обводки у предметов, которые персонаж не может использовать, в сохранённых сумках и банке сразу, без повторного открытия окна
-- Исправлено: красная обводка не появлялась на рецептах, когда профессия изучена, но не изучена для дополнения рецепта или навыка в ней не хватает (например, наложение чар Shadowlands)
-- Исправлено отсутствие перерисовки сохранённых сумок и банка после нового снимка и при смене темы, шрифта или значков
-- Исправлено смещение и размытие заголовков разделов и подписей в сумках и банке в виде категорий
+- Добавлена кнопка очистки в конце полей поиска и ввода.
+- Исправлено: строка «Недавнее» в кармане оставляла перемещённый предмет на прежнем месте.
+- Исправлено: кнопка сортировки не убирала пустые места в строке «Недавнее» в сумках и кармане.
+- Исправлено: предметы, недоступные для выставления на аукцион, не затемнялись при открытии и повторном открытии аукциона, в том числе после сортировки.
+- Исправлено: фильтр «Только переносимые» скрывал валюты отряда, которые персонаж ещё ни разу не получал.
+- Исправлено: количество свободных ячеек на панели сумок не учитывало настройки размера и положения счётчика предметов.
+- Исправлено: списки валют и персонажей не подстраивались под размер окна сумок или банка при его изменении.
+- Исправлено: рамки ячеек в сумках и банке при переключении между видом категорий и сеткой получали лишний оттенок или тускнели. Кроме того, сумка реагентов теряла обводку ячеек после каждого переключения.
