@@ -749,7 +749,7 @@ function P:BuildPanel()
   ns.PixelBackdrop(str)
   ns.SetBg(str, Theme:C(Theme:IsLight() and "slot" or "bg"))
   ns.SetEdge(str, Theme:C("stroke"))
-  str:SetTextInsets(6, 6, 4, 4)
+  str:SetTextInsets(6, 26, 4, 4)
   str:SetPoint("TOPLEFT", reset, "BOTTOMLEFT", 0, -CODE_GAP)
   str:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -PAD, PAD)
   str:SetScript("OnEscapePressed", function(s) s:ClearFocus() end)
@@ -762,10 +762,7 @@ function P:BuildPanel()
   local hint = Theme:Label(str, 11, "dim")
   ns.LocalText(hint, "Profile code")
   hint:SetPoint("LEFT", str, "LEFT", 7, 0)
-  local function refreshHint(s) hint:SetShown(s:GetText() == "") end
-  str:SetScript("OnTextChanged", refreshHint)
-  str:SetScript("OnEditFocusLost", function(s) refreshHint(s) end)
-  refreshHint(str)
+  ns.SetupField(str, hint)
   f.strHint = hint
 
   f.row1 = { ren, dup, fresh }

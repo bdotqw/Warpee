@@ -639,7 +639,7 @@ function factories.catlist(parent, spec)
     ns.SnapPoint(numBox, "TOPLEFT", lp, "TOPLEFT", 0, -28)
     numBox:SetFont(dropdownFont(), BASE_FONT - 1, ns.OutlineFlags())
     numBox:SetTextColor(Theme:C("text"))
-    numBox:SetTextInsets(6, 6, 0, 0)
+    numBox:SetTextInsets(6, 24, 0, 0)
     numBox:SetAutoFocus(false)
     numBox:SetNumeric(true)
     numBox:SetMaxLetters(4)
@@ -649,7 +649,6 @@ function factories.catlist(parent, spec)
     nph:SetJustifyH("LEFT")
     nph:SetWordWrap(false)
     ns.LocalText(nph, "Item level")
-    numBox:SetScript("OnTextChanged", function(s) nph:SetShown(s:GetText() == "") end)
     Theme:Track(numBox, function(s)
       ns.SetBg(s, Theme:C("bg")); s:SetTextColor(Theme:C("text"))
       if not s:HasFocus() then ns.SetEdge(s, Theme:C("stroke")) end
@@ -683,6 +682,7 @@ function factories.catlist(parent, spec)
     addLvl:SetScript("OnClick", commitLevel)
     numBox:SetScript("OnEnterPressed", commitLevel)
     numBox:SetScript("OnEscapePressed", function(s) s:SetText(""); s:ClearFocus() end)
+    ns.SetupField(numBox, nph)
     m.levelPane = lp
 
     catPicker = m
@@ -1078,7 +1078,7 @@ function factories.catlist(parent, spec)
             math.ceil(r.nameBox.ph:GetStringWidth() or 0) + 24))))
           if not r.nameBox:HasFocus() then
             r.nameBox:SetText(e.name or "")
-            r.nameBox.ph:SetShown((e.name or "") == "")
+            r.nameBox:RefreshField()
           end
           part.divCap:Hide()
           part.headLine:ClearAllPoints()
@@ -1137,7 +1137,7 @@ function factories.catlist(parent, spec)
         r.nameBox.ph:SetText(names[i] or ns.L["Name"])
         if not r.nameBox:HasFocus() then
           r.nameBox:SetText(e.name or "")
-          r.nameBox.ph:SetShown((e.name or "") == "")
+          r.nameBox:RefreshField()
         end
         local ids = pinIds(e)
         -- Empty and Other own no pins and no rule, so neither shows the "+"; every real row does, lit

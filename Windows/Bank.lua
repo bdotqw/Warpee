@@ -617,8 +617,12 @@ function ns.RefreshBagDim(kind)
   if Bags.frame and Bags.frame:IsShown() then
     if Bags.ApplySearch then Bags:ApplySearch() end
     if Bags.BrowseState then Bags:BrowseState() end
-  elseif ns.Pocket and ns.Pocket.ApplySearch then
-    ns.Pocket:ApplySearch()
+  else
+    -- The window is shut: the cells are not repainted here, so the next warm open has to do it. The
+    -- generation has already moved, and a full paint left pending is what makes Resume walk every cell
+    -- instead of resuming onto the stale grey the edge was meant to change.
+    if ns.Pocket and ns.Pocket.ApplySearch then ns.Pocket:ApplySearch() end
+    if ns.Bags then ns.Bags.openPaint = true end
   end
   -- The picture this edge just left is the new stamp: an edge that repeats its answer is free.
   if ns.DimSig then ns.Bags.dimPainted = ns.DimSig(ns.CtxProbe and ns.CtxProbe() or nil) end

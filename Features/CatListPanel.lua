@@ -98,11 +98,11 @@ function factories.catlistpanel(env)
     -- instead, and the "edit as text" toggle opens it for a simple rule too. Commits like the old field.
     local rawBox = makeBox(p, "Rule", 400)
     rawBox:SetScript("OnEditFocusLost", function(s)
-      ns.SetEdge(s, Theme:C("stroke")); s.ph:SetShown(s:GetText() == "")
+      ns.SetEdge(s, Theme:C("stroke")); s:RefreshField()
       if p.wpeId then Cats:SetSearchById(p.wpeId, s:GetText()); relayout(); Options:ReflowPages() end
     end)
     rawBox:SetScript("OnTextChanged", function(s)
-      s.ph:SetShown(s:GetText() == "")
+      s:RefreshField()
       if not s:HasFocus() then return end
       -- Only commit the rule and redraw the bags while typing; NOT ReflowPages, which rebuilds this very
       -- panel and drops the editbox focus mid-word (a space or a pause fired it). The panel is reflowed
@@ -340,7 +340,7 @@ function factories.catlistpanel(env)
       p.rawBox:SetWidth(usable)
       if not p.rawBox:HasFocus() then
         p.rawBox:SetText(raw)
-        p.rawBox.ph:SetShown(raw == "")
+        p.rawBox:RefreshField()
       end
       p.rawBox:Show()
       y = y + CAT_ROW_H + 6

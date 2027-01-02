@@ -22,7 +22,7 @@ function factories.catlistbox(env)
     end)
     box:SetFont(dropdownFont(), BASE_FONT - 1, ns.OutlineFlags())
     box:SetTextColor(Theme:C("text"))
-    box:SetTextInsets(6, 6, 0, 0)
+    box:SetTextInsets(6, 24, 0, 0)
     box:SetAutoFocus(false)
     box:SetMaxLetters(maxLen)
     local ph = Theme:Label(box, BASE_FONT - 2, "faint")
@@ -34,6 +34,7 @@ function factories.catlistbox(env)
     box:SetScript("OnEnterPressed", function(s) s:ClearFocus() end)
     box:SetScript("OnEscapePressed", function(s) s:ClearFocus() end)
     box:SetScript("OnEditFocusGained", function(s) ns.SetEdge(s, Theme:C("accent")) end)
+    ns.SetupField(box, ph)
     return box
   end
 end

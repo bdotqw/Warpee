@@ -38,9 +38,14 @@ end
 -- The short name this file calls it by.
 local pocketSize = ns.PocketIconSize
 
+local HEAD_DROP = 0
+
 local function applyDensity()
   local d = ns.Density(pocketSize())
   PAD, BAND = d.pocketPad + Theme:ContentPad("side"), d.pocketBand
+  -- Only the Blizzard skin's own header sits tighter against its band at the larger slot steps: the four
+  -- marks on the right step down by the density's drop there, none in the flat skins.
+  HEAD_DROP = (Theme.skin == "blizzard" and d.pocketHeadDrop) or 0
   LABEL_H, LABEL_GAP = ns.HeadSize(d.labelH), d.labelGap
   BOX_H, BOX_GAP = d.searchH, d.pocketGap
   PICK_SIZE, PICK_GAP, PICK_PAD = d.pickSize, d.pickGap, d.pickPad
@@ -392,19 +397,12 @@ local function indexHeld()
   scanStamp, listDirty = bagStamp, false
 end
 
--- Whether the index the last scan built still describes the bags. Building it sweeps every slot of every
--- bag -- the most expensive single thing a warm open does -- and this reads one slot per
--- pin instead. A slot's item only changes with a bag event, which is exactly when the index is marked
--- dirty, so a pin whose slot now holds something else (the potion was used, the piece was moved) answers
--- no and the sweep follows. A bare id pin is proven by its id alone: the cell is painted live from that slot,
--- so it shows whatever the bag holds there either way. An exact pin names one copy, so it is proven by that
--- copy's own key: an upgrade rewrites the bonus ids in place, and a twin of the same id in another slot must
--- not vouch for it. A pin the bags do not hold at all cannot be proven absent without the sweep, and it
--- takes it.
-local function indexHolds()
-  -- The Recent row is a list of its own and moves without a bag changing: an item used up leaves it and a
-  -- new one takes its place. Each of its cells remembers the slot it was drawn from, so the answer the list
-  -- gives now is compared with that memory -- nothing is placed here, and a row that moved takes the pass.
+-- The Recent row is a list of its own and moves without a bag changing: an item used up leaves it and a
+-- new one takes its place. Each of its cells remembers the slot it was drawn from, so the answer the list
+-- gives now is compared with that memory -- nothing is placed here, and a row that moved takes the pass.
+-- Asked apart from the stamp proof: the list re-points a moved item in its own delayed pass, after the
+-- bag event has already been counted, so a picture proved fresh at this stamp can still hold an old slot.
+local function recentHolds()
   local R = ns.Recent
   if R and R.PocketOn and R:PocketOn() then
     local recMax = Pocket.recMax or 0
@@ -423,6 +421,19 @@ local function indexHolds()
       end
     end
   end
+  return true
+end
+
+-- Whether the index the last scan built still describes the bags. Building it sweeps every slot of every
+-- bag -- the most expensive single thing a warm open does -- and this reads one slot per
+-- pin instead. A slot's item only changes with a bag event, which is exactly when the index is marked
+-- dirty, so a pin whose slot now holds something else (the potion was used, the piece was moved) answers
+-- no and the sweep follows. A bare id pin is proven by its id alone: the cell is painted live from that slot,
+-- so it shows whatever the bag holds there either way. An exact pin names one copy, so it is proven by that
+-- copy's own key: an upgrade rewrites the bonus ids in place, and a twin of the same id in another slot must
+-- not vouch for it. A pin the bags do not hold at all cannot be proven absent without the sweep, and it
+-- takes it.
+local function pinsHold()
   local get = C_Container and C_Container.GetContainerItemID
   local list = Pocket:List()
   if not (get and list) then return false end
@@ -461,6 +472,10 @@ local function indexHolds()
     end
   end
   return any
+end
+
+local function indexHolds()
+  return recentHolds() and pinsHold()
 end
 
 local function scan(full)
@@ -1226,7 +1241,7 @@ function Pocket:NeedsLayout()
     -- -- a merged stack moves a badge, and that paint reads the slot without placing anything.
     -- A written pin list is a change of picture itself: a cleared cell has to be taken down and an added
     -- one placed, whatever the pins left prove about the slots they sat in.
-    if listDirty or wornDirty or not (indexFresh() or indexHolds()) then return true end
+    if listDirty or wornDirty or not recentHolds() or not (indexFresh() or pinsHold()) then return true end
     indexHeld()
   end
   local n, m = self:Cols() * self:Rows(), self:RecentCount()
@@ -1363,18 +1378,25 @@ function Pocket:Layout()
   sizeGlyph(self.gearBtn, hb)
   sizeGlyph(self.lockBtn, hb)
   sizeGlyph(self.plusBtn, hb)
+  -- The row hangs off its top edges, the way the bags' and the bank's header rows do. A glyph box can
+  -- come out an odd count of physical pixels at a fractional ui scale (22 ui units are 23 pixels at 0.74),
+  -- and a middle sitting on the pixel grid puts the two one pixel borders on either side of a pixel
+  -- boundary, so one side renders thinner or drops out. With the top edge on the grid and a height of
+  -- whole pixels, both borders keep a full pixel.
+  local glyphH = self.closeBtn.wpeSetH or self.closeBtn:GetHeight() or hb
+  local btnTop = mid + HEAD_DROP - glyphH / 2
   self.closeBtn:ClearAllPoints()
-  ns.SnapPoint(self.closeBtn, "RIGHT", w, "TOPRIGHT", -(6 + Theme:ContentPad("side")), -mid)
+  ns.SnapPoint(self.closeBtn, "TOPRIGHT", w, "TOPRIGHT", -(6 + Theme:ContentPad("side")), -btnTop)
   -- The row is the close, the cog, the lock and the plus: the cog stands second from the right, on the
   -- cross's own chain, and the other two keep their places left of it.
   self.gearBtn:ClearAllPoints()
-  ns.SnapPoint(self.gearBtn, "RIGHT", self.closeBtn, "LEFT", -4, 0)
+  ns.SnapPoint(self.gearBtn, "TOPRIGHT", self.closeBtn, "TOPLEFT", -4, 0)
   local rightBtn = self.gearBtn
   -- The lock sits between the close and the plus, so the plus keeps the outermost slot it has
   -- always had and the new button is the one that moves in.
   if self.lockBtn then
     self.lockBtn:ClearAllPoints()
-    ns.SnapPoint(self.lockBtn, "RIGHT", rightBtn, "LEFT", -4, 0)
+    ns.SnapPoint(self.lockBtn, "TOPRIGHT", rightBtn, "TOPLEFT", -4, 0)
     rightBtn = self.lockBtn
     -- The lock's state is an accent underline the paint shows or hides, so the flip only has to ask for
     -- the repaint -- sizeGlyph above repaints on a size change alone and would leave the mark wearing the
@@ -1384,7 +1406,7 @@ function Pocket:Layout()
   end
   if self.plusBtn then
     self.plusBtn:ClearAllPoints()
-    ns.SnapPoint(self.plusBtn, "RIGHT", rightBtn, "LEFT", -4, 0)
+    ns.SnapPoint(self.plusBtn, "TOPRIGHT", rightBtn, "TOPLEFT", -4, 0)
     rightBtn = self.plusBtn
   end
 
@@ -1676,9 +1698,13 @@ function Pocket:PickPaint()
     ns.SnapPoint(self.picksTitle, "LEFT", p, "TOPLEFT", pad, -mid)
   end
   if self.picksClose then
-    sizeGlyph(self.picksClose, math.min(ns.Density(pocketSize()).pocketBand - 4, 24))
+    local closeH = math.min(ns.Density(pocketSize()).pocketBand - 4, 24)
+    sizeGlyph(self.picksClose, closeH)
+    -- Hung off its top edge, like the pocket's own header marks: at a fractional ui scale the box can be
+    -- an odd count of physical pixels, and a middle anchor puts its two borders half a pixel off.
+    closeH = self.picksClose.wpeSetH or self.picksClose:GetHeight() or closeH
     self.picksClose:ClearAllPoints()
-    ns.SnapPoint(self.picksClose, "RIGHT", p, "TOPRIGHT", -(6 + side), -mid)
+    ns.SnapPoint(self.picksClose, "TOPRIGHT", p, "TOPRIGHT", -(6 + side), -(mid - closeH / 2))
   end
   if self.idField then
     -- The box writes into whichever list the popup is filling, so both faces carry it: the pocket's own
@@ -1814,6 +1840,10 @@ function Pocket:TogglePicks(mode, frame, x, y)
     self:ClosePicks()
     return
   end
+  -- A list never stands with the character picker: opening either Popular face, the pocket's own or the
+  -- bags' favorites, takes the character list down first. The close sits on the opening path only, so
+  -- the press that puts the popup away leaves the picker alone.
+  if ns.CharPicker then ns.CharPicker:Close() end
   picksMode = want
   picksAnchor = (want == "fav") and { frame = frame, x = x, y = y } or nil
   self:PickPaint()
@@ -1830,7 +1860,6 @@ function Pocket:TogglePicks(mode, frame, x, y)
   for _, id in ipairs(self:PickIDs()) do
     if C_Item and C_Item.RequestLoadItemDataByID then C_Item.RequestLoadItemDataByID(id) end
   end
-  if self.idField and want == "pocket" then self.idField.box:SetFocus() end
 end
 
 -- Whether the popup is filling the pocket or the bags' Favorites, so a caller can repaint or close it
@@ -1881,6 +1910,14 @@ function Pocket:Refresh()
   -- The item is not gone, it is on the cursor. The drop clears the cursor and asks again -- the
   -- frame-late pass in Drop, and PinFromCursor for a drop on a cell -- so waiting loses nothing.
   if self.lifted and CursorHasItem() then return end
+  -- Recent has not run the pass this bag event queued yet: its slots still name where a moved piece sat
+  -- before, and painting the row from them would blank its cell and fill it again a moment later. The
+  -- pass's own refresh asks the pocket again once the list has the new place.
+  local R = ns.Recent
+  if R and R.Pending and R:Pending() then
+    self:Soon()
+    return
+  end
   -- The same gate the open reads: a bag event that moved nothing the window draws leaves the picture
   -- standing, and the pass that places every cell is paid only when one really moved. This runs on every
   -- bag event while the window stands, so it is the one place where that pass is worth questioning.
@@ -1901,6 +1938,10 @@ function Pocket:Open()
   -- releasing it only clears that exposure mark -- Unhold then has no record left to move the pocket with,
   -- and the lines below place the window the way an open always does.
   if self.picksFrame and self.picksFrame:IsShown() and picksMode == "fav" then self:ClosePicks() end
+  -- The player's own open is the pocket's turn on the screen: the character list is another list, and
+  -- this window takes it down rather than letting the two stand together. The hidden record has already
+  -- been consumed above, so the picker's own release only clears the exposure mark.
+  if ns.CharPicker then ns.CharPicker:Close() end
   local pp = WarpeeDB and WarpeeDB.pocketPos
   local anchor = ns.Bags and ns.Bags.frame
   if pp then

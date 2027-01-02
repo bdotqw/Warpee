@@ -878,18 +878,38 @@ function Rec:RefreshLock(bag, slot)
     end
   end
 end
+-- A sort and an opening paint sweep the row whole, so they are also the moments a place the carry hold
+-- still keeps in the history can be let go: if its piece has no seat in any bag and is not being carried,
+-- it is gone, and keeping it until the hold runs out would leave the row one sort or one open short of
+-- closing. The piece on the cursor and one just put down are kept -- they are between bags until they
+-- land, and the piece in hand is out of every bag by definition until it is put down.
+local function dropUnseated()
+  if byHand() then return end
+  local t, cur = GetCursorInfo and GetCursorInfo()
+  cur = (t == "item" and cur) or nil
+  for i = 1, MAX_SLOTS do
+    local key = cells[i]
+    if key and not seated(key) then
+      local held = type(key) == "string" and guidItem[key] or key
+      if held ~= cur then remove(key) end
+    end
+  end
+end
+
 -- Close the gaps in the bags' row. An item that has been used, sold or mailed leaves its cell empty while the
 -- ones after it keep their places, so a row of five with the first two gone read as three items stranded in
 -- the middle of the window. Slots belong to the window, not to the history: the pocket keeps its own order and
 -- its own ghosts, so this rewrites the bags' view alone. Only a hidden window closes its row: while the bags
 -- stand, holes stay where they are and a new arrival takes the first free place. The close (OnHide) and the
--- paint while shut are what settle, invisibly.
-function Rec:Settle()
+-- paint while shut are what settle, invisibly. A sort is the one pass that closes a shown row: the player has
+-- asked for the order to change, so the row tidies with the grid under the same gesture (force).
+function Rec:Settle(force)
   local out, n = bagView.cells, bagCapacity()
   if not (out and n) then return false end
   local bags = (self.args and self.args.bags) or ns.Bags
   local frame = bags and bags.frame
-  if frame and frame.IsShown and frame:IsShown() then return false end
+  if not force and frame and frame.IsShown and frame:IsShown() then return false end
+  if force then dropUnseated() end
   -- The view keeps the cell of an item the list has already let go until a feed reads the history: settling
   -- first closed the places that were already empty and left the one that mattered standing, which is why the
   -- first Sort after a drop looked like it had done nothing and the second one closed the row.
@@ -897,16 +917,18 @@ function Rec:Settle()
   return packView(out, n)
 end
 
--- The pocket's own row, closed the same way and under the same rule: only while the pocket is hidden. Its own
--- pool and its own width, because the two windows keep their own order. Returns whether anything moved, and
--- moves Rec.orderGen when it did so the next open cannot take the warm path over the packed cells.
-function Rec:SettlePocket(n)
+-- The pocket's own row, closed the same way and under the same rule: only while the pocket is hidden, or on
+-- a sort, where the player asks for the order to change (force). Its own pool and its own width, because
+-- the two windows keep their own order. Returns whether anything moved, and moves Rec.orderGen when it did
+-- so the next open cannot take the warm path over the packed cells.
+function Rec:SettlePocket(n, force)
   local P = ns.Pocket
   local out = pocketView.cells
   n = n or (P and P.RecentCount and P:RecentCount()) or 0
   if not (out and n > 0) then return false end
   local frame = P and P.frame
-  if frame and frame.IsShown and frame:IsShown() then return false end
+  if not force and frame and frame.IsShown and frame:IsShown() then return false end
+  if force then dropUnseated() end
   -- The feed runs first, and it is not a formality: the view keeps a cell the list has already let go until
   -- a feed reads the history and drops it. Compacting the view as it stands closed the gaps that were already
   -- there and left standing the one that mattered, which is the hole an open on a used-up row showed.
@@ -942,7 +964,10 @@ function Rec:Apply(bags, x, top, size, gap, force)
   local shown = (frame.IsShown and frame:IsShown()) and true or false
   if self.fresh or not shown or not self.paintedShown then
     self.fresh = nil
-    self:Settle()
+    -- The opening paint is the moment the row is made whole again, the way a close is: a place the carry
+    -- hold kept past the close (a piece sold or used just before it) has no seat now and is let go here,
+    -- so the first open after the sale already shows the row closed.
+    self:Settle(true)
     feed = viewFeed(bagView, n, false)
   end
   -- Whether this paint is the opening one or one the player is working in, read from the paint itself and not
@@ -1127,6 +1152,13 @@ soon = function(bag)
     -- the delayed bag event brings), so the row blinked through a blank there. The whole pass paints.
     if not only then Rec:Refresh() end
   end)
+end
+
+-- Whether a bag burst is still waiting for its pass. Between the bag event and that pass the list's
+-- slots still name where each piece sat before the move, so a window that draws the row from them would
+-- paint the old place empty and put the piece back a moment later -- a blink on every move.
+function Rec:Pending()
+  return queued and true or false
 end
 
 local ev = CreateFrame("Frame")

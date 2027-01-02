@@ -60,6 +60,24 @@ local function applyDensity()
   BOX      = math.max(12, ROW_H - 8)
 end
 
+-- The list never grows past the window it opened beside: the same chrome arithmetic Paint lays the panel
+-- out with (the title line, the search box and the two margins), leaving the owner's own height for the
+-- rows. The character picker caps its list against the same window the same way.
+local function ownerCap(win)
+  local winH = win and win.GetHeight and win:GetHeight()
+  if not (winH and winH > 0) then return nil end
+  local top = Theme:TopInset() + Theme:ContentPad("top")
+  local chrome = TITLE_H + PAD + top + SEARCH_H + 8 + 8 + Theme:ContentPad("bottom")
+  local cap = winH - chrome
+  -- Keep the capped list a pixel off the owner's edge: SnapValue rounds to the nearest pixel, and a cap
+  -- that lands just under the edge must not round back over it.
+  local unit = ns.PixelUnit(win)
+  if unit and unit > 0 and cap > ROW_H * 6 then
+    cap = math.floor(cap / unit + 0.0001) * unit - unit
+  end
+  return math.max(ROW_H * 6, cap)
+end
+
 -- The row's own numbers are the step's too, and a pooled row is dressed again when the step moves: the
 -- frame is built once, so nothing here may be baked in at birth.
 local function dressRow(r)
@@ -88,6 +106,28 @@ local list      = {}   -- the walk's rows, kept between paints so a tick costs n
 local scanning  -- the guard: the walk is running and fired the event it answers
 local refire    -- something arrived during the walk: one more pass when it is done
 local pending
+local switchingFilter -- our own SetCurrencyFilter is running: the update it fires is not the player's change
+
+-- The client answers its list in the filter the currency tab holds. The character-only view leaves out
+-- warband-transferable currencies this character has never earned, and those are exactly the rows the
+-- transfer cut has to show -- and the rows the client's own transfer chain names by index. So turning the
+-- cut on moves the client's filter to the account-transferable view and leaves it there: a restore would
+-- bring back a list the row, the arm and the track switch no longer match.
+local function transferFilter()
+  local E = Enum and Enum.CurrencyFilterType
+  return E and E.DiscoveredAndAllAccountTransferable or 2
+end
+
+local function useTransferList(CI)
+  if not (CI and CI.GetCurrencyFilter and CI.SetCurrencyFilter) then return false end
+  if InCombatLockdown and InCombatLockdown() then return false end
+  local target = transferFilter()
+  if CI.GetCurrencyFilter() == target then return true end
+  switchingFilter = true
+  local ok = pcall(CI.SetCurrencyFilter, target)
+  switchingFilter = false
+  return ok and CI.GetCurrencyFilter() == target
+end
 
 -- The one switch of the panel, shared by the tick box and the row's Shift-click: the client's pin
 -- flips at once (the character panel agrees), the row's own record follows without a second walk, and
@@ -466,7 +506,11 @@ function Pick:Paint(keepScroll)
   end
   for i = #rows + 1, #self.rows do self.rows[i]:Hide() end
   self.child:SetHeight(ns.SnapValue(self.child, math.max(1, y)))
-  self.listH = ns.SnapValue(self.sf, math.min(MAX_LIST, math.max(ROW_H * 6, y)))
+  local capH = ownerCap(self.win)
+  self.capH = capH
+  local listH = math.min(MAX_LIST, math.max(ROW_H * 6, y))
+  if capH then listH = math.min(listH, capH) end
+  self.listH = ns.SnapValue(self.sf, listH)
   -- The panel's own width: the step's minimum, or wide enough for the longest name the walk has shown,
   -- with ninety points of slack as the ceiling -- one enormous localized name must not push the panel off
   -- the screen. The widest name is remembered, so narrowing the list with a search cannot make the panel
@@ -555,19 +599,24 @@ function Pick:Scan(keep)
   if not (self.frame and self.frame:IsShown()) then return end
   if scanning then refire = true; return end
   scanning = true
-  -- Reads only, never switches: the client's filter (character or warband) answers to the game's own
-  -- hands alone, so the walk takes whatever list the tab currently shows and the label above names it.
   local CI = C_CurrencyInfo
   -- The warband roster arrives late: ask for it while open, and the event above rescans when it lands.
-  if CI.RequestCurrencyDataForAccountCharacters
-     and CI.IsAccountCharacterCurrencyDataReady and not CI.IsAccountCharacterCurrencyDataReady() then
+  local ready = true
+  if CI.IsAccountCharacterCurrencyDataReady then ready = CI.IsAccountCharacterCurrencyDataReady() and true or false end
+  if CI.RequestCurrencyDataForAccountCharacters and CI.IsAccountCharacterCurrencyDataReady and not ready then
     CI.RequestCurrencyDataForAccountCharacters()
   end
+  -- Under the transfer cut the client's own list has to be the account-transferable one: the never-earned
+  -- warband coins are absent from the character-only list altogether, and the client's transfer chain and
+  -- the track switch both address the rows of the visible list. The filter is set once and left standing
+  -- so every scan, arm and repaint reads the same list.
+  if self.onlyTransfer then useTransferList(CI) end
   local expanded = {}
-  local rows, headers = ns.Cur.WalkList(CI, {}, expanded)
-  list = rows
-  ns.Cur.RestoreList(CI, expanded)
+  local ok, rows = pcall(ns.Cur.WalkList, CI, {}, expanded)
+  if ok then list = rows end
+  pcall(ns.Cur.RestoreList, CI, expanded)
   scanning = false
+  if not ok then error(rows, 0) end
   -- A deferred pass re-reads rather than repainting stale rows.
   if refire then
     refire = nil
@@ -590,10 +639,11 @@ function Pick:Request()
 end
 
 -- The header's one filter: the whole list, or only the currencies another character can send over. It is
--- a cut of the rows this panel already holds -- the client's own account-transferable flag -- so it costs
--- no walk of the client's list and never changes what the game itself shows. Kept between sessions (the
--- bags already remember their other shape choices), because a player who works with the warband's coins
--- wants the panel to open on them.
+-- a cut of the rows this panel already holds -- the client's own account-transferable flag. Turning it on
+-- moves the game's currency filter to the account-transferable view, where the rows the character-only
+-- view left out are present, and leaves it there so Ctrl-transfer and Shift-track address a standing list.
+-- Kept between sessions (the bags already remember their other shape choices), because a player who works
+-- with the warband's coins wants the panel to open on them.
 function Pick:SetOnlyTransfer(on)
   on = on and true or false
   self.onlyTransfer = on or nil
@@ -606,7 +656,7 @@ function Pick:SetOnlyTransfer(on)
   -- The cut is a new list, so the scroll goes back to its head: a filter toggled while the player stood
   -- deep in the full list would otherwise keep that offset over a shorter one and leave the panel blank
   -- until the wheel walked it back up.
-  if self.frame and self.frame:IsShown() then self:Paint() end
+  if self.frame and self.frame:IsShown() then self:Scan() end
 end
 
 -- Called by Features/Currencies.lua when the tracking changes: the ticks are repainted, the client is
@@ -855,6 +905,9 @@ function Pick:Build()
   ev:RegisterEvent("CURRENCY_DISPLAY_UPDATE")
   ev:RegisterEvent("ACCOUNT_CHARACTER_CURRENCY_DATA_RECEIVED")
   ev:SetScript("OnEvent", function(_, event)
+    -- Our own filter switch is not the player moving the game's list: folding it in would book another
+    -- scan that switches again, and the two would keep handing the event back and forth.
+    if switchingFilter then return end
     -- The warband roster arrives late: a rescan when it lands fills the transferable rows.
     if w:IsShown() then Pick:Request() end
   end)
@@ -885,6 +938,7 @@ function Pick:Toggle(anchor, place)
   -- land the panel lower than the bags' own bottom.
   local win = (anchor and anchor.frame) or anchor
   self.win = win
+  self.capH = ownerCap(win)
   if place == "bottom" then
     -- The add door stands at the foot of the bags, so its panel opens there, on the left flank the row
     -- runs from. The helper still guards that side off the screen.

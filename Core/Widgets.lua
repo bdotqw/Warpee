@@ -2402,6 +2402,74 @@ function ns.RegisterLinkBox(box, idMode)
   linkBoxes[#linkBoxes + 1] = box
 end
 
+-- The typed fields share one empty-state rule and one clear control. The hint is a caption for an
+-- empty, unfocused field: it leaves as soon as the caret lands in the box and comes back only if the box
+-- is still empty when the focus leaves, so the caret never sits on top of it. The clear mark is the small
+-- ringed cross at the field's trailing edge, shown only while there is text to clear; it is this addon's
+-- own raster glyph (Media\Icons\clear.tga), tinted from the theme like the other marks.
+local CLEAR_PATH = "Interface\\AddOns\\Warpee\\Media\\Icons\\clear"
+
+-- The clear mark's side follows the field's density step: compact and medium fields keep 14, the roomy
+-- field (icon size 44-56) takes 18. 12 washed out on the compact field; 16 still read small on the roomy one.
+local function fieldClearSide(h)
+  if (h or 22) >= 24 then return 18 end
+  return 14
+end
+
+function ns.SetupField(box, hint, opts)
+  opts = opts or {}
+  hint = hint or box.Hint
+  if hint then box.Hint = hint end
+  if not box.wpeClear then
+    local host = opts.host or box
+    local clear = CreateFrame("Button", nil, host)
+    if opts.anchor then
+      opts.anchor(clear)
+    else
+      ns.SnapPoint(clear, "RIGHT", box, "RIGHT", -5, 0)
+    end
+    -- The mark follows the field's density step and resizes with it (12 washed out on the compact field).
+    local function sizeClear()
+      local side = fieldClearSide(box:GetHeight())
+      ns.SnapSize(clear, side, side)
+    end
+    sizeClear()
+    box:HookScript("OnSizeChanged", sizeClear)
+    clear:RegisterForClicks("LeftButtonUp")
+    local tex = clear:CreateTexture(nil, "ARTWORK")
+    tex:SetTexture(CLEAR_PATH)
+    tex:SetAllPoints(clear)
+    clear.icon = tex
+    local function paint()
+      local r, g, b = Theme:C(clear.wpeHot and "text" or "dim")
+      tex:SetVertexColor(r, g, b)
+    end
+    clear.Repaint = paint
+    Theme:Track(clear, paint)
+    paint()
+    clear:SetScript("OnEnter", function(s) s.wpeHot = true; paint() end)
+    clear:SetScript("OnLeave", function(s) s.wpeHot = nil; paint() end)
+    clear:SetScript("OnClick", function()
+      box:SetText("")
+      if box.SetFocus then box:SetFocus() end
+      if box.RefreshField then box:RefreshField() end
+    end)
+    clear:Hide()
+    box.wpeClear = clear
+  end
+  local function refresh(s)
+    local empty = (s:GetText() or "") == ""
+    if hint then hint:SetShown(empty and not s:HasFocus()) end
+    if box.wpeClear then box.wpeClear:SetShown(not empty) end
+  end
+  box.RefreshField = refresh
+  box:HookScript("OnTextChanged", refresh)
+  box:HookScript("OnEditFocusGained", refresh)
+  box:HookScript("OnEditFocusLost", refresh)
+  refresh(box)
+  return box.wpeClear
+end
+
 function ns.CreateSearchBox(parent, onChanged, hintKey)
   local box = CreateFrame("EditBox", nil, parent, "BackdropTemplate")
   ns.SnapBox(box, nil, 22)
@@ -2415,23 +2483,23 @@ function ns.CreateSearchBox(parent, onChanged, hintKey)
   end)
   box:SetFont(ns.Fonts:Current(), 13, ns.OutlineFlags())
   box:SetTextColor(Theme:C("text"))
-  box:SetTextInsets(8, 8, 0, 0)
+  box:SetTextInsets(8, 28, 0, 0)
   box:SetAutoFocus(false)
 
-  local hint = Theme:Label(box, 13, "dim")
+  -- The hint sits in the faint ink the settings search uses: it is a prompt, not text already typed.
+  local hint = Theme:Label(box, 13, "faint")
   hint:SetPoint("LEFT", 8, 0)
   ns.LocalText(hint, hintKey or "Search")
   box.Hint = hint
 
-  local function refreshHint(s) hint:SetShown(s:GetText() == "") end
   box:SetScript("OnTextChanged", function(s)
-    refreshHint(s)
     if onChanged then onChanged(s:GetText()) end
   end)
   box:SetScript("OnEditFocusGained", function(s) ns.SetEdge(s, Theme:C("accent")) end)
-  box:SetScript("OnEditFocusLost", function(s) ns.SetEdge(s, Theme:C("stroke")); refreshHint(s) end)
+  box:SetScript("OnEditFocusLost", function(s) ns.SetEdge(s, Theme:C("stroke")) end)
   box:SetScript("OnEscapePressed", function(s) s:SetText(""); s:ClearFocus() end)
   box:SetScript("OnEnterPressed", function(s) s:ClearFocus() end)
+  ns.SetupField(box, hint)
   linkBoxes[#linkBoxes + 1] = box
   return box
 end
@@ -2449,6 +2517,7 @@ function ns.CreateIdField(parent, opts)
   local boxH = opts.height or 22
   local numSize = opts.font or 14
   local small = opts.smallFont or (numSize - 1)
+  local clearSide = fieldClearSide(boxH)
 
   local f = CreateFrame("Frame", nil, parent, "BackdropTemplate")
   ns.SnapBox(f, nil, boxH + 6)
@@ -2458,8 +2527,10 @@ function ns.CreateIdField(parent, opts)
   local function paint(s)
     local live = s.wpeHot or s.wpeDrag
     ns.SetBg(s, Theme:C(live and "panelHi" or "bg"))
-    local er, eg, eb = Theme:C(live and "accent" or "strokeSoft")
-    ns.SetEdge(s, er, eg, eb, live and 1 or 0.6)
+    -- Focus lights only the border: the fill stays the resting one, the way the search fields read.
+    local lit = live or s.wpeFocus
+    local er, eg, eb = Theme:C(lit and "accent" or "strokeSoft")
+    ns.SetEdge(s, er, eg, eb, lit and 1 or 0.6)
   end
   f.Repaint = paint
   paint(f)
@@ -2483,6 +2554,8 @@ function ns.CreateIdField(parent, opts)
   box:SetAutoFocus(false)
   box:SetNumeric(true)
   box:SetMaxLetters(6)
+  box:SetScript("OnEditFocusGained", function() f.wpeFocus = true; paint(f) end)
+  box:SetScript("OnEditFocusLost", function() f.wpeFocus = nil; paint(f) end)
   f.box = box
 
   -- One empty-state hint that names the way in, spanning the field so a long translation has room: it owns
@@ -2499,22 +2572,31 @@ function ns.CreateIdField(parent, opts)
   -- width, so a divider mid-hint would read as a break in the sentence.
   local div = Theme:Rect(f, "strokeSoft", "ARTWORK")
   ns.PixelLine(div, 1, "w")
-  div:SetPoint("TOPLEFT", box, "TOPRIGHT", 6, -2)
-  div:SetPoint("BOTTOMLEFT", box, "BOTTOMRIGHT", 6, 2)
+  -- The clear mark sits in the flow right after the digits, so the divider and the preview follow it:
+  -- digits, a small gap, the cross, then the hairline and the item preview.
+  local clearGap = 5
   div:Hide()
   f.div = div
 
   -- Right of the divider: the live preview of the item the id names — its icon, then its name. Empty until
   -- a valid id resolves.
   local ic = f:CreateTexture(nil, "ARTWORK")
-  ic:SetPoint("LEFT", box, "RIGHT", 14, 0)
   ns.SnapSize(ic, boxH - 6, boxH - 6)
   ic:SetTexCoord(0.08, 0.92, 0.08, 0.92)
   ic:Hide()
   f.ic = ic
+
+  -- The divider and the preview follow the clear mark, and the mark changes side with the field's
+  -- density step: keep both points together so a taller box moves them out with the larger mark.
+  local function positionFlow()
+    div:SetPoint("TOPLEFT", box, "TOPRIGHT", clearSide + 10, -2)
+    div:SetPoint("BOTTOMLEFT", box, "BOTTOMRIGHT", clearSide + 10, 2)
+    ic:SetPoint("LEFT", box, "RIGHT", clearSide + 18, 0)
+  end
+  positionFlow()
   local name = Theme:Label(f, small, "text")
   name:SetPoint("LEFT", ic, "RIGHT", 5, 0)
-  name:SetPoint("RIGHT", -30, 0)
+  name:SetPoint("RIGHT", f, "RIGHT", -30, 0)
   name:SetJustifyH("LEFT")
   name:SetWordWrap(false)
   name:Hide()
@@ -2531,15 +2613,17 @@ function ns.CreateIdField(parent, opts)
   ok:Hide()
   f.ok = ok
 
-  -- Hidden ruler in the number's own font: the box grows with the typed digits, so the first
-  -- ones never scroll out of sight while the preview still owns the width beside it.
+  -- Hidden ruler in the number's own font. The field reserves the width of six digits from the start,
+  -- so the cross and the divider stay put while a full id is typed.
   local measure = Theme:Label(f, numSize, "text")
   measure:Hide()
 
   local function fitBox()
     measure:SetText(box:GetText() or "")
     local want = measure:GetStringWidth() + 14
-    local room = (f:GetWidth() or 0) - 110
+    measure:SetText("000000")
+    want = math.max(want, measure:GetStringWidth() + 14)
+    local room = (f:GetWidth() or 0) - (114 + clearSide)
     if room < boxW then room = boxW end
     if want < boxW then want = boxW end
     if want > room then want = room end
@@ -2552,7 +2636,7 @@ function ns.CreateIdField(parent, opts)
     local id = tonumber(text)
     if not id and text ~= "" then id = C_Item.GetItemInfoInstant(text) end
     local empty = text == ""
-    ph:SetShown(empty)
+    if box.RefreshField then box:RefreshField() else ph:SetShown(empty) end
     div:SetShown(not empty)
     if id and id > 0 then
       local tex = ns.PinIcon(id)
@@ -2582,6 +2666,11 @@ function ns.CreateIdField(parent, opts)
   box:SetScript("OnEscapePressed", function(s) s:SetText(""); s:ClearFocus(); preview() end)
   ok:SetScript("OnClick", commit)
   ns.RegisterLinkBox(box, true)
+  ns.SetupField(box, ph, {
+    host = f,
+    anchor = function(b) ns.SnapPoint(b, "LEFT", box, "RIGHT", clearGap, 0) end,
+  })
+  f.clear = box.wpeClear
 
   -- The face travels with the call: a pin entry is rebuilt with its page, but the pocket's panel is not, so
   -- the pocket hands its density font through on every paint.
@@ -2598,10 +2687,14 @@ function ns.CreateIdField(parent, opts)
   -- and its step changes with the pocket's size, so the frame and the preview icon follow the box.
   f.SetBoxHeight = function(s, h)
     boxH = h
+    clearSide = fieldClearSide(h)
     box:SetHeight(h)
     ns.SnapSize(ic, h - 6, h - 6)
+    positionFlow()
     ns.SnapBox(s, nil, h + 6)
+    fitBox()
   end
+  fitBox()
   return f
 end
 

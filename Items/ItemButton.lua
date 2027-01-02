@@ -609,12 +609,27 @@ local function muteAnim(ag)
   end)
 end
 
-function ns.SetSlotBorder(b, r, g, bl, a)
-  a = a or 1
+local function writeEdge(b, r, g, bl, a)
   if b.edgeR == r and b.edgeG == g and b.edgeB == bl and b.edgeA == a then return end
   b.edgeR, b.edgeG, b.edgeB, b.edgeA = r, g, bl, a
   b.bT:SetColorTexture(r, g, bl, a); b.bB:SetColorTexture(r, g, bl, a)
   b.bL:SetColorTexture(r, g, bl, a); b.bR:SetColorTexture(r, g, bl, a)
+end
+
+function ns.SetSlotBorder(b, r, g, bl, a)
+  a = a or 1
+  -- While a ring stands on the edge lines, the slot's own base colour is remembered under it and not
+  -- drawn: the ring owns the lines until it leaves, and it must come off into the base the latest paint
+  -- asked for, not the one it found when it started. Writing the base through while the ring stood (and
+  -- leaving its remembered copy stale) was what put an old palette's line -- violet in some themes -- back
+  -- on the cell the moment the ring left.
+  if b.edgeRing then
+    local base = b.edgeBase
+    if base then base[1], base[2], base[3], base[4] = r, g, bl, a
+    else b.edgeBase = { r, g, bl, a } end
+    return
+  end
+  writeEdge(b, r, g, bl, a)
 end
 
 -- The ring on the cell's own four edge lines. Those sit on the very edge already (RING_INSET is 0); while
@@ -634,10 +649,10 @@ local function edgeRarityRing(b, r, g, bl, a)
     if b.edgeRing then
       b.edgeRing = nil
       edgeRingThickness(b, ns.PX(b.ringFrame or b, 1))
-      -- The colour it wore before the ring took the lines: the empty line on a grid cell, nothing on a
-      -- guild-bank button. The paint has usually written that colour already, so this is the same write.
+      -- The colour it wears under the ring: the empty line on a grid cell, nothing on a guild-bank
+      -- button, kept current by SetSlotBorder while the ring stood.
       local base = b.edgeBase
-      if base then ns.SetSlotBorder(b, base[1], base[2], base[3], base[4]) end
+      if base then writeEdge(b, base[1], base[2], base[3], base[4]) end
     end
     b.ringOn = false
     return
@@ -650,7 +665,7 @@ local function edgeRarityRing(b, r, g, bl, a)
   end
   local px = edgeRingWidth(b)
   if b.edgeW ~= px then edgeRingThickness(b, px) end
-  ns.SetSlotBorder(b, r, g, bl, ra)
+  writeEdge(b, r, g, bl, ra)
   b.ringOn, b.ringR, b.ringG, b.ringB, b.ringA = true, r, g, bl, a
 end
 
@@ -2107,6 +2122,11 @@ local function paintSeenSame(b, link)
   local B = ns.Bags
   return s.link == link and s.gen == (ns.PaintGen or 0)
      and s.style == (B and B.styleGen or 0) and s.font == (B and B.fontPath or "")
+     -- The recipe facts the caller drops the link for: a cell handed to another view, run or kind keeps
+     -- the same item and the same generations, so without these the guard took the dropped link straight
+     -- back and left it wearing the ring of the view it was painted in.
+     and s.cat == (b.wpeCat or false) and s.run == (b.wpeRun or false)
+     and s.kind == (b.wpeKind or false) and s.force == (b.wpeForce or false)
 end
 
 local function paintSeenMark(b, link)
@@ -2114,6 +2134,16 @@ local function paintSeenMark(b, link)
   if not s then s = {}; paintSeen[b] = s end
   local B = ns.Bags
   s.link, s.gen, s.style, s.font = link, ns.PaintGen or 0, B and B.styleGen or 0, B and B.fontPath or ""
+  s.cat, s.run, s.kind, s.force = b.wpeCat or false, b.wpeRun or false, b.wpeKind or false, b.wpeForce or false
+end
+
+-- Whether a cell that kept its piece but changed container has to answer for the reagent ring: only the
+-- grid rings by the bag a cell stands in, and only the reagent bag (or a profession bag, whose kind is
+-- already part of the cell's own key) changes that ring. In the grouped view the ring reads the item's
+-- class, so the container moving means nothing there.
+local function ringBagChanged(b, bagID)
+  if b.wpeCat then return false end
+  return b.wpeRingBag ~= bagID and (bagID == ns.reagentBag or b.wpeRingBag == ns.reagentBag)
 end
 
 function ns.ClearItemPaint()
@@ -2185,6 +2215,7 @@ end
 -- badges stay as they were painted and only the edge is redrawn.
 local function paintCellRing(b, bagID, info, iClassID, qi, hl, unusable)
   local q = info and info.quality
+  b.wpeRingBag = bagID
   ns.SetSlotBorder(b, Theme:C("emptyLine"))
   -- In the grid the reagent ring means "sits in the reagent bag"; in the grouped view it means "is a
   -- reagent" by item class, so a Reagents section reads with one ring whatever bag each item came from.
@@ -2239,6 +2270,7 @@ end
 function ns.UpdateItemButton(b, force)
   local instant = ns.ItemInstant or (C_Item and C_Item.GetItemInfoInstant)
   local bagID, slot = b.wpeBagID, b:GetID()
+  local slotMoved = b.wpeLocBag ~= bagID or b.wpeLocSlot ~= slot
   local info = (ns.ContainerInfo or C_Container.GetContainerItemInfo)(bagID, slot)
   local link = info and (info.hyperlink or info.iconFileID) or false
   local count = info and info.stackCount or 0
@@ -2338,7 +2370,29 @@ function ns.UpdateItemButton(b, force)
       -- that disagrees with the verdict is a reason to draw the cell again.
       why = "verdict"
     elseif b.meta and b.meta.isGear and b.wpeSetEpoch ~= Sets.epoch then why = "outfit"
+    -- The grid's reagent ring reads the bag a cell stands in, and a cell handed another slot with the
+    -- same piece keeps its link and every slot fact the key compares -- only the container moved. A cell
+    -- from a plain bag landing on a reagent bag slot (or the other way) has to answer for the ring, and
+    -- an empty cell handed the same way has no link at all to pull it through the guard.
+    elseif ringBagChanged(b, bagID) then
+      why = "ring"
     elseif force then why = "force"
+    end
+  end
+  -- A cell handed another slot with the same piece skips the full paint below, but the facts read off the
+  -- slot still have to follow it: the location the bank asks about, the bag the reagent test reads and the
+  -- blocked answer that depends on both. Kept out of the paint so the hand-off keeps its cheap path.
+  local function syncSlot()
+    if not slotMoved then return end
+    slotMoved = false
+    b.wpeLocBag, b.wpeLocSlot = bagID, slot
+    b.wpeBlockGen, b.wpeSearchSet = nil, nil
+    local m = b.meta
+    if m then
+      local loc = slotLoc(b, bagID, slot)
+      m.bag, m.slot, m.loc = bagID, slot, loc
+      m.reagent = (bagID == ns.reagentBag) or m.classID == Enum.ItemClass.Tradegoods
+                  or m.classID == Enum.ItemClass.Reagent
     end
   end
   if not why then
@@ -2346,19 +2400,21 @@ function ns.UpdateItemButton(b, force)
     -- own button stamps a rectangle on the icon when it is handed an item, and on some builds that lands
     -- after this pass has already run. Verifying it here costs two reads and leaves the cell alone when
     -- the rectangle is still the one the setting asks for.
+    syncSlot()
     ns.ApplyIconZoom(b)
     return b.itemName
   end
   -- A cell whose only moved fact is the verdict keeps its picture: the red edge is the one thing the read
   -- changes, and redrawing the textures, the quality overlay and the badges for it was most of the frame a
   -- skill-up cost. A forced pass and a moved outfit epoch still take the full paint below.
-  if why == "verdict" and not force and info and hl
+  if (why == "verdict" or why == "ring") and not force and info and hl
      and not (b.meta and b.meta.isGear and b.wpeSetEpoch ~= Sets.epoch) then
     paintSeenMark(b, link)
     b.link, b.wpeCount, b.wpeMark, b.wpeQuestKey, b.wpeBound, b.wpeSetEpoch =
       link, count, mark, qkey, bound, Sets.epoch
     b.wpeUnusable = unusable
     b.wpeSearchSet, b.wpeSearchPainted = nil, nil
+    syncSlot()
     local _, _, _, _, _, iClassID = instant(hl)
     paintCellRing(b, bagID, info, iClassID, qi, hl, unusable)
     return b.itemName, true
@@ -2367,6 +2423,7 @@ function ns.UpdateItemButton(b, force)
   b.link, b.wpeCount, b.wpeMark, b.wpeQuestKey, b.wpeBound, b.wpeSetEpoch =
     link, count, mark, qkey, bound, Sets.epoch
   b.wpeUnusable = unusable
+  b.wpeLocBag, b.wpeLocSlot = bagID, slot
   -- The cell is about to be drawn, so what the search pass applied to it no longer describes it: a paint
   -- can move or clear any badge its alphas reach for, and its meta is rewritten below. The record is
   -- dropped here, where the paint is committed, so the next search pass runs in full (see
@@ -2381,6 +2438,7 @@ function ns.UpdateItemButton(b, force)
     -- verdict is kept the same way, for the same reason: an empty slot wears no red edge.
     b.wpeItemLocked = false
     b.wpeUnusable, b.wpeUnusableLink, b.wpeUnusableGen, b.wpeUnusableLinkGen = false, nil, nil, nil
+    b.wpeRingBag = bagID
     SetItemButtonTexture(b, nil)
     ns.ClearCellIcon(b)
     SetItemButtonCount(b, 0)
@@ -3204,8 +3262,8 @@ function ns.PaintBadgeDim(b)
   -- while a search was up stayed at BADGE_DIM after the search was cleared (the border read as gone), and a
   -- cell dimmed after its paint kept a ring at full strength on a faded cell.
   if b.edgeRing then
-    ns.SetSlotBorder(b, b.ringR or 0, b.ringG or 0, b.ringB or 0,
-                     (dim and ns.BADGE_DIM or 1) * (b.ringA or 1))
+    writeEdge(b, b.ringR or 0, b.ringG or 0, b.ringB or 0,
+              (dim and ns.BADGE_DIM or 1) * (b.ringA or 1))
   end
   for i = 1, #DIMKEYS do
     local key = DIMKEYS[i]
@@ -3394,11 +3452,12 @@ function ns.CreateBagButton(parent, bagID, size)
   icon:SetPoint("TOPLEFT", 1, -1); icon:SetPoint("BOTTOMRIGHT", -1, 1)
   icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
   b.icon = icon
+  -- The free-slot number wears the stack count badge: its size and corner come from the same
+  -- settings the item counts use, measured against this button's own cell size.
   local cf = math.max(10, math.floor(size * 0.30))
   local cnt = Theme:Label(b, cf, "text")
-  cnt:SetPoint("BOTTOMRIGHT", -1, 1)
-  b.count = cnt
-  b.cntFontSize = cf
+  b.count, b.Count = cnt, cnt
+  b.wpeCell = size
   b:SetScript("OnEnter", function(s)
     s.wpeHover = true
     ns.SetEdge(s, Theme:C("accent"))

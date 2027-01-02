@@ -515,7 +515,17 @@ function ns.Toggle(show, automatic)
     -- What this open is about to draw, declared before the window appears: a context edge the client sends
     -- while the frame is coming up then finds the picture it would paint already claimed, and the full pass
     -- below paints it once. Without this the two land one after the other and the pool is painted twice.
-    if ns.DimSig then Bags.dimPainted = ns.DimSig(ns.CtxProbe and ns.CtxProbe() or nil) end
+    -- A claim for a different answer than the cells actually hold is not a paint: move the blocked generation
+    -- and ask the warm open to repaint every cell, or the edge arriving after the claim finds the old answer
+    -- still cached and the open resumes onto cells that never saw the new rule.
+    if ns.DimSig then
+      local now = ns.DimSig(ns.CtxProbe and ns.CtxProbe() or nil)
+      if Bags.dimPainted ~= nil and Bags.dimPainted ~= now then
+        if ns.BumpBlocked then ns.BumpBlocked() end
+        Bags.openPaint = true
+      end
+      Bags.dimPainted = now
+    end
     -- Raised while still hidden. A strata change re-sorts the client's render list, and doing it with the
     -- grid already on screen re-sorts every cell for nothing; raising first is free either way.
     ns.Theme:Raise(f)

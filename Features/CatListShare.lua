@@ -30,9 +30,7 @@ function factories.catlistshare(env)
     -- naming it. The 60-character default of a row's own field would cut a real code in half and a half
     -- code is one nobody can copy, so this one takes whatever a paste hands it.
     local codeBox = makeBox(row, "Categories code", 8192)
-    codeBox:SetScript("OnTextChanged", function(s) s.ph:SetShown(s:GetText() == "") end)
-    codeBox:SetScript("OnEditFocusLost", function(s) s.ph:SetShown(s:GetText() == "") end)
-    codeBox.ph:Show()
+    codeBox:RefreshField()
     row.shareCode = codeBox
 
     -- Empty means empty however it was typed: a field holding a few spaces is one the player means to fill.
@@ -45,6 +43,7 @@ function factories.catlistshare(env)
       if text == "" then say(T("Nothing to export")) return end
       codeBox:SetText(text)
       codeBox:SetFocus()
+      codeBox:RefreshField()
       codeBox:HighlightText()
       say(T("Exported %s, press Ctrl and C to copy"):format(T("Categories")))
     end)

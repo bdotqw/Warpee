@@ -19,6 +19,43 @@ local function applyDensity(src)
   PICK_ROWS = d.pickerRows or 10
 end
 
+-- Where the top row (Hidden, search, close) sits under each skin. The Blizzard themes carry frame art
+-- with a header band: the lifted one needs the row brought down into it, and the flat one keeps the row
+-- where the title band ends -- at the last density step the taller row is raised so the buttons stay
+-- inside that band.
+local function topRowY(skin, pad, rowH)
+  if skin == "blizzardflat" then
+    return pad - (rowH >= 30 and 8 or 3)
+  elseif skin == "blizzard" then
+    return pad + 20
+  end
+  return pad
+end
+
+-- The list never grows past the window it opened beside: the same chrome arithmetic Paint lays the
+-- panel out with -- both margins, the header block and the lifted Blizzard row, the top row and the air
+-- under it -- leaving the owner's own height for the rows. Read on every paint, the way the currency
+-- list reads its own owner (Features/CurrencyPicker.lua), so the list follows the window when it grows
+-- or shrinks while the list stands.
+local function ownerCap(win)
+  local winH = win and win.GetHeight and win:GetHeight()
+  if not (winH and winH > 0) then return nil end
+  local top, drop = topRowY(Theme.skin, PAD, ROW_H), 0
+  if Theme.skin == "blizzard" then drop = 12 end
+  local extraTop, extraBottom = Theme:ContentPad("top"), Theme:ContentPad("bottom")
+  top = top + extraTop
+  local topH = math.max(23, ROW_H - 2)
+  local extra = math.max(0, top + topH + 4 - (PAD + HEAD_H + drop + extraTop))
+  local cap = winH - (PAD * 2 + HEAD_H + drop + extraTop + extraBottom + extra)
+  -- Keep the capped list off the owner's edge: SnapValue rounds the frame's height to the nearest
+  -- pixel, so a cap that lands just under the edge must not round back over it.
+  local unit = ns.PixelUnit and ns.PixelUnit(win)
+  if unit and unit > 0 and cap > 3 * ROW_H then
+    cap = math.floor(cap / unit + 0.0001) * unit
+  end
+  return math.max(3 * ROW_H, cap)
+end
+
 local Picker = { rows = {} }
 ns.CharPicker = Picker
 
@@ -334,39 +371,71 @@ function Picker:Paint(keepScroll)
   end
   for i = n + 1, #self.rows do self.rows[i]:Hide() end
 
+  -- One height for the whole top row (the field and the two buttons beside it), so the placeholder sits
+  -- level with them and the clear mark scales with the list. Compact keeps its old 23.
+  local topH = math.max(23, ROW_H - 2)
+  local fontKey = path .. "|" .. tostring(FONT - 2) .. "|" .. tostring(ns.OutlineFlags())
   if self.filter then
-    self.filter:SetFont(path, FONT - 2, ns.OutlineFlags())
-    if self.filter.Hint then self.filter.Hint:SetFont(path, FONT - 2, ns.OutlineFlags()) end
+    if self.filter.wpeFilterH ~= topH then
+      self.filter.wpeFilterH = topH
+      self.filter:SetHeight(topH)
+    end
+    -- The face is only re-applied when it actually changes: a repaint runs on every wheel tick, and
+    -- SetFont there re-laid the text out under the pointer for no reason.
+    if self.filter.wpeFilterFont ~= fontKey then
+      self.filter.wpeFilterFont = fontKey
+      self.filter:SetFont(path, FONT - 2, ns.OutlineFlags())
+      if self.filter.Hint then self.filter.Hint:SetFont(path, FONT - 2, ns.OutlineFlags()) end
+    end
   end
   local skin = Theme.skin
   local outer = Theme:ContentPad("side")
   local extraTop, extraBottom = Theme:ContentPad("top"), Theme:ContentPad("bottom")
-  local top, wide, drop, side = PAD, 0, 0, 0
-  if skin == "blizzardflat" then top = PAD - 3
-  elseif skin == "blizzard" then top = PAD + 20; wide = 16; drop = 12; side = 2 end
+  local top, wide, drop, side = topRowY(skin, PAD, ROW_H), 0, 0, 0
+  if skin == "blizzard" then wide = 16; drop = 12; side = 2 end
   top = top + extraTop
   if self.hideBtn then
-    self.hideBtn:ClearAllPoints()
-    ns.SnapPoint(self.hideBtn, "TOPLEFT", self.frame, "TOPLEFT", PAD + side + outer, -top)
-    self.hideBtn.Text:SetFont(path, FONT - 2, ns.OutlineFlags())
-    local w = math.max(68, math.ceil(self.hideBtn.Text:GetStringWidth()) + 18)
-    self.hideBtn.wpeBoxW = w
-    ns.SnapBox(self.hideBtn, w, 23)
+    local b = self.hideBtn
+    b:ClearAllPoints()
+    ns.SnapPoint(b, "TOPLEFT", self.frame, "TOPLEFT", PAD + side + outer, -top)
+    if b.wpeHideFont ~= fontKey then
+      b.wpeHideFont = fontKey
+      b.Text:SetFont(path, FONT - 2, ns.OutlineFlags())
+      b.wpeHideW = nil
+    end
+    if not b.wpeHideW then
+      b.wpeHideW = math.max(68, math.ceil(b.Text:GetStringWidth()) + 18)
+    end
+    -- Only resize when the box really changes: a repeated SnapBox re-runs AlignToScreen after the anchor
+    -- was just reset, which made the word step back and forth on every repaint during a scroll.
+    if b.wpeTopW ~= b.wpeHideW or b.wpeTopH ~= topH then
+      b.wpeTopW, b.wpeTopH = b.wpeHideW, topH
+      b.wpeBoxW = b.wpeHideW
+      ns.SnapBox(b, b.wpeHideW, topH)
+    end
   end
   if self.close then
     self.close:ClearAllPoints()
     self.close:SetPoint("TOPRIGHT", -PAD + side - outer, -top)
+    ns.SizeGlyph(self.close, topH)
   end
   self:UpdateHiddenBorder()
 
+  -- The list starts under the whole top row with a little air; the Blizzard skin lifts the row, so the
+  -- scroll frame follows it rather than running under the close button at the compact step.
+  local scrollTop = PAD + HEAD_H + drop + extraTop
+  local extra = math.max(0, top + topH + 4 - scrollTop)
+  scrollTop = scrollTop + extra
   self.sf:ClearAllPoints()
-  ns.SnapPoint(self.sf, "TOPLEFT", self.frame, "TOPLEFT", PAD + outer, -(PAD + HEAD_H + drop + extraTop))
+  ns.SnapPoint(self.sf, "TOPLEFT", self.frame, "TOPLEFT", PAD + outer, -scrollTop)
   ns.SnapPoint(self.sf, "BOTTOMRIGHT", self.frame, "BOTTOMRIGHT", -(PAD + BAR_W + 2 + outer), PAD + extraBottom)
   local maxRows = math.max(3, PICK_ROWS)
   local bodyH = math.max(ROW_H, math.min(y, MAX_ROWS * ROW_H, maxRows * ROW_H))
-  if self.capH then bodyH = math.min(bodyH, self.capH) end
+  local capH = ownerCap(self.win)
+  self.capH = capH
+  if capH then bodyH = math.min(bodyH, capH) end
   ns.SnapSize(self.frame, widest + PAD * 2 + wide + BAR_W + 2 + outer * 2,
-    PAD * 2 + HEAD_H + bodyH + drop + extraTop + extraBottom)
+    PAD * 2 + HEAD_H + bodyH + drop + extraTop + extraBottom + extra)
   Theme:FitPlateOf(self.frame)
   ns.SnapSize(self.child, widest + wide, math.max(1, y))
   -- This one takes its side of the window. The two side panels are mutually exclusive (Toggle takes the
@@ -416,6 +485,11 @@ function Picker:Toggle(anchor, side, onSelect, currentKey, mode, size)
   -- The two side panels never stand together: this one takes the currency panel down, so the pair can
   -- never crowd one flank or stack a second panel past the screen's own edge.
   if ns.CurPicker then ns.CurPicker:Close() end
+  -- The Popular popup is a list too, in either face, and two lists never stand together: opening the
+  -- character list puts it away outright. The pocket itself is stepped aside by Hold below, the way it
+  -- is for every list, and comes back when the list goes (unless the bags are already closed -- see
+  -- Pocket:Unhold).
+  if ns.Pocket and ns.Pocket.ClosePicks then ns.Pocket:ClosePicks() end
   self.anchor, self.onSelect, self.currentKey = anchor, onSelect, currentKey
   self.mode = mode
   self.query, self.showHidden = nil, false
@@ -425,15 +499,6 @@ function Picker:Toggle(anchor, side, onSelect, currentKey, mode, size)
   if self.filter then self.filter:SetText(""); self.filter:ClearFocus() end
   self:UpdateHiddenBorder()
   local win = (anchor and anchor.GetParent and anchor:GetParent()) or anchor
-  local winH = win and win.GetHeight and win:GetHeight()
-  if winH and winH > 0 then
-    local drop = 0
-    if Theme.skin == "blizzard" then drop = 12 end
-    self.capH = math.max(3 * ROW_H, winH - (PAD * 2 + HEAD_H + drop
-      + Theme:ContentPad("top") + Theme:ContentPad("bottom")))
-  else
-    self.capH = nil
-  end
   if not win then return end
   -- The list belongs to the window that opened it: when that window goes away, so does the list. The bank
   -- does not close the picker itself, so without the owner hook the list would stay standing beside a
@@ -443,6 +508,13 @@ function Picker:Toggle(anchor, side, onSelect, currentKey, mode, size)
   if win.HookScript and not win.wpePickerOwner then
     win.wpePickerOwner = true
     win:HookScript("OnHide", function() Picker:Close() end)
+    -- The owner resized with the list standing: paint again against the new height, so a shrinking
+    -- bags or bank window carries the list down with it and a growing one gives the rows back. The
+    -- currency panel follows the same window through the bags' relayout; the character list has no
+    -- such relay, so the owner's own size hook is what carries it.
+    win:HookScript("OnSizeChanged", function()
+      if Picker.frame and Picker.frame:IsShown() and Picker.win == win then Picker:Paint(true) end
+    end)
   end
   -- The wanted side is a preference, not an anchor: Paint places the panel through ns.SidePlace, which
   -- moves it to the other flank when the wanted one would run off the screen.

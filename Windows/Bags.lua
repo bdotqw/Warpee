@@ -1307,7 +1307,6 @@ function Bags:LayoutBagWindow()
   local BBAND = 26
   local size, pxGap, step = ns.GridMetrics(w, self:BagWinButtonSize(), BGAP)
   BGAP = pxGap
-  local cf = ns.Badge("count").s
   local band = Theme:HeaderBand(w, BBAND)
   local top = Theme:ContentPad("top")
   local BHEAD = band and (band + 6) or (30 + Theme:TopInset())
@@ -1327,10 +1326,12 @@ function Bags:LayoutBagWindow()
     b:ClearAllPoints()
     if prev then ns.SnapPoint(b, "LEFT", prev, "RIGHT", BGAP, 0)
     else ns.SnapPoint(b, "TOPLEFT", w, "TOPLEFT", BPAD, -BHEAD) end
-    b.cntFontSize = cf
-    if b.count then
-      b.count:ClearAllPoints()
-      b.count:SetPoint("BOTTOMRIGHT", -3, 3)
+    b.wpeCell = size
+    if b.Count and ns.ApplyBadge then
+      ns.ApplyBadge(b, "count")
+      -- The number stays readable whatever the stack count toggle says, the way the currency
+      -- rows keep theirs: the badge only lends its size and corner here.
+      b.Count:SetAlpha(1)
     end
     prev = b
   end
@@ -4451,7 +4452,10 @@ function Bags:UpdateBagBar()
     b.icon:SetTexture(tex or "Interface\\PaperDoll\\UI-PaperDoll-Slot-Bag")
     local free = select(1, C_Container.GetContainerNumFreeSlots(bagID)) or 0
     b.count:SetText(free > 0 and free or "")
-    if b.count and b.cntFontSize then ns.SetOutlined(b.count, b.cntFontSize) end
+    if b.Count and ns.ApplyBadge then
+      ns.ApplyBadge(b, "count")
+      b.Count:SetAlpha(1)
+    end
   end
 end
 
@@ -4803,6 +4807,11 @@ do
       -- to repeat: a close that lands while the frame is still up clears nothing, and the interaction hide
       -- that follows clears it.
       if ns.RefreshBagDim then ns.RefreshBagDim("houseClosed") end
+      -- The close has just painted the cells without the house, so the stamp that says what they were
+      -- painted with has to move too. Left at the value a layout wrote while the house was still up, the
+      -- next open compared it to the frame, read "already painted" and skipped the grey -- only a moved
+      -- piece, redrawn by its own pass, brought it back.
+      if ns.Bags then ns.Bags.houseAt = auctionUp() end
       return
     end
     -- A pass that painted with the house already up has nothing left to say. The frame is what that paint
@@ -4810,6 +4819,7 @@ do
     -- frame the window comes up in, and the event lands after it.
     if ns.Bags and ns.Bags.houseAt == auctionUp() then return end
     if ns.RefreshBagDim then ns.RefreshBagDim() end
+    if ns.Bags then ns.Bags.houseAt = auctionUp() end
   end)
 end
 
@@ -6599,8 +6609,11 @@ end
 function Bags:ApplyToButton(b, filters, ownFilters)
   if not ownFilters then filters = self.filters end
   local g = ns.BlockGen
-  if b.wpeBlockGen ~= g or b.wpeBlockLink ~= b.link or b.wpeBlockBound ~= b.wpeBound then
+  local bag, slot = b.wpeBagID, (b.GetID and b:GetID()) or nil
+  if b.wpeBlockGen ~= g or b.wpeBlockLink ~= b.link or b.wpeBlockBound ~= b.wpeBound
+     or b.wpeBlockBag ~= bag or b.wpeBlockSlot ~= slot then
     b.wpeBlockGen, b.wpeBlockLink, b.wpeBlockBound = g, b.link, b.wpeBound
+    b.wpeBlockBag, b.wpeBlockSlot = bag, slot
     if ns.AddonBlockCtx and not ns.AddonBlockCtx() then
       -- Every addon window is shut, so five of the six answers are false by their own first line. Only the
       -- client's context is still asked: it can grey a cell with no addon window up (a socket, a scrapper).
@@ -6882,10 +6895,14 @@ function Bags:SortSettle()
   C_Timer.After(0.2, function()
     if self.sortGen ~= gen then return end
     self.sorting = false
-    -- A sort only repaints the row: the recent places belong to the window and close on its close, never
-    -- live while the player is working in it. Refresh asks the pocket for its own pass.
+    -- A sort closes the recent rows the way a close does, once, here on the settled order: the player has
+    -- asked for the order to change, so the row tidies with the grid in the same gesture rather than waiting
+    -- for the window to close. Both windows draw the same list out of their own pools, so both rows pack in
+    -- one shift; Refresh then repaints them from the packed places and asks the pocket for its own pass.
     local R = ns.Recent
     if R and R.Refresh and R.args and self.frame and self.frame:IsShown() then
+      if R.Settle then R:Settle(true) end
+      if R.SettlePocket then R:SettlePocket(nil, true) end
       R:Refresh()
     end
     -- The sort moved cells, so the whole grid is re-placed rather than repainted in place; the parked set
